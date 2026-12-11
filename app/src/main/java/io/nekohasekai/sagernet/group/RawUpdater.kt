@@ -525,6 +525,7 @@ object RawUpdater : GroupUpdater() {
                                     "name" -> bean.name = opt.value.toString()
                                     "server" -> bean.serverAddress = opt.value as String
                                     "port" -> bean.serverPort = opt.value.toString().toInt()
+                                    "udp-port", "udpPort" -> bean.udpPort = opt.value.toString().toIntOrNull() ?: 0
                                     "token", "password" -> bean.token = opt.value.toString()
                                     "mode" -> bean.mode = opt.value.toString()
                                     "sni" -> bean.sni = opt.value.toString()

@@ -19,6 +19,7 @@ class WhyNetSettingsActivity : ProfileSettingsActivity<WhyNetBean>() {
     private val name = pbm.add(PreferenceBinding(Type.Text, "name"))
     private val serverAddress = pbm.add(PreferenceBinding(Type.Text, "serverAddress"))
     private val serverPort = pbm.add(PreferenceBinding(Type.TextToInt, "serverPort"))
+    private val udpPort = pbm.add(PreferenceBinding(Type.TextToInt, "udpPort"))
     private val token = pbm.add(PreferenceBinding(Type.Text, "token"))
     private val mode = pbm.add(PreferenceBinding(Type.Text, "mode"))
     private val sni = pbm.add(PreferenceBinding(Type.Text, "sni"))
@@ -43,6 +44,9 @@ class WhyNetSettingsActivity : ProfileSettingsActivity<WhyNetBean>() {
 
         findPreference<EditTextPreference>(Key.SERVER_PORT)!!.apply {
             setOnBindEditTextListener(EditTextPreferenceModifiers.Port)
+        }
+        findPreference<EditTextPreference>("udpPort")!!.apply {
+            setOnBindEditTextListener(EditTextPreferenceModifiers.Number)
         }
         findPreference<EditTextPreference>("token")!!.apply {
             summaryProvider = PasswordSummaryProvider

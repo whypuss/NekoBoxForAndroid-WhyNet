@@ -14,6 +14,9 @@ fun buildSingBoxOutboundWhyNetBean(bean: WhyNetBean): SingBoxOptions.Outbound_Wh
         type = "whynet"
         server = bean.serverAddress
         server_port = bean.serverPort
+        if ((bean.udpPort ?: 0) in 1..65535 && bean.udpPort != bean.serverPort) {
+            udp_port = bean.udpPort
+        }
         token = bean.token
         mode = bean.mode.blankAsNull()?.lowercase()?.takeIf { it in VALID_MODES } ?: "hybrid"
         sni = bean.sni.blankAsNull()
@@ -38,6 +41,9 @@ fun WhyNetBean.toUri(): String {
     }
     val m = mode.blankAsNull()?.lowercase()?.takeIf { it in VALID_MODES } ?: "hybrid"
     builder.addQueryParameter("mode", m)
+    if ((udpPort ?: 0) in 1..65535 && udpPort != serverPort) {
+        builder.addQueryParameter("udpPort", udpPort.toString())
+    }
     if (!sni.isNullOrBlank()) {
         builder.addQueryParameter("sni", sni)
     }
@@ -79,5 +85,6 @@ fun parseWhyNet(url: String): WhyNetBean {
         }
         upMbps = (link.queryParameter("up") ?: link.queryParameter("up_mbps"))?.toIntOrNull() ?: 0
         downMbps = (link.queryParameter("down") ?: link.queryParameter("down_mbps"))?.toIntOrNull() ?: 0
+        udpPort = (link.queryParameter("udpPort") ?: link.queryParameter("udp_port"))?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
     }
 }

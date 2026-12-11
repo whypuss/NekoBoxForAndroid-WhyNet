@@ -18,6 +18,11 @@
             app:title="@string/server_port"
             app:useSimpleSummaryProvider="true" />
         <EditTextPreference
+            app:icon="@drawable/ic_maps_directions_boat"
+            app:key="udpPort"
+            app:title="@string/whynet_udp_port"
+            app:useSimpleSummaryProvider="true" />
+        <EditTextPreference
             app:icon="@drawable/ic_settings_password"
             app:key="token"
             app:title="@string/whynet_token" />

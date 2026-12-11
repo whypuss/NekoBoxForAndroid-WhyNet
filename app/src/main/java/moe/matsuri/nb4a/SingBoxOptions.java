@@ -4681,6 +4681,8 @@ public class SingBoxOptions {
 
         public Integer server_port;
 
+        public Integer udp_port;
+
         public String token;
 
         public String mode;

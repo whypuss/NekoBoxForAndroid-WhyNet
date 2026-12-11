@@ -23,6 +23,7 @@ const Type = "whynet"
 type Options struct {
 	option.DialerOptions
 	option.ServerOptions
+	UDPPort   uint16 `json:"udp_port,omitempty"`
 	Token     string `json:"token"`
 	Mode      string `json:"mode,omitempty"`
 	SNI       string `json:"sni,omitempty"`

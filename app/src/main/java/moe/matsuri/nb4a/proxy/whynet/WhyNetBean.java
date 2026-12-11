@@ -32,6 +32,7 @@ public class WhyNetBean extends AbstractBean {
     public Boolean allowInsecure;
     public Integer upMbps;
     public Integer downMbps;
+    public Integer udpPort;
 
     @Override
     public void initializeDefaultValues() {
@@ -43,11 +44,12 @@ public class WhyNetBean extends AbstractBean {
         if (allowInsecure == null) allowInsecure = true;
         if (upMbps == null) upMbps = 0;
         if (downMbps == null) downMbps = 0;
+        if (udpPort == null) udpPort = 0;
     }
 
     @Override
     public void serialize(ByteBufferOutput output) {
-        output.writeInt(0);
+        output.writeInt(1);
         super.serialize(output);
         output.writeString(token);
         output.writeString(mode);
@@ -56,6 +58,7 @@ public class WhyNetBean extends AbstractBean {
         output.writeBoolean(allowInsecure);
         output.writeInt(upMbps);
         output.writeInt(downMbps);
+        output.writeInt(udpPort);
     }
 
     @Override
@@ -69,6 +72,9 @@ public class WhyNetBean extends AbstractBean {
         allowInsecure = input.readBoolean();
         upMbps = input.readInt();
         downMbps = input.readInt();
+        if (version >= 1) {
+            udpPort = input.readInt();
+        }
     }
 
     @NotNull

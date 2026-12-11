@@ -159,16 +159,18 @@ type bufferedConn struct {
 func (b *bufferedConn) Read(p []byte) (int, error) { return b.br.Read(p) }
 
 type hybridClient struct {
-	dialer     N.Dialer
-	server     M.Socksaddr
-	serverAddr string
-	token      string
-	sni        string
-	mode       Mode
-	insecure   bool
-	pinSHA256  string
-	upMbps     uint32
-	downMbps   uint32
+	dialer        N.Dialer
+	server        M.Socksaddr
+	udpServer     M.Socksaddr
+	serverAddr    string
+	udpServerAddr string
+	token         string
+	sni           string
+	mode          Mode
+	insecure      bool
+	pinSHA256     string
+	upMbps        uint32
+	downMbps      uint32
 
 	id     [SessionIDSize]byte
 	ctx    context.Context
@@ -199,16 +201,26 @@ func newHybridClient(d N.Dialer, opts Options) (*hybridClient, error) {
 		return nil, err
 	}
 	srv := opts.ServerOptions.Build()
+	udpSrv := srv
+	if opts.UDPPort > 0 {
+		udpSrv = M.Socksaddr{
+			Addr: srv.Addr,
+			Fqdn: srv.Fqdn,
+			Port: opts.UDPPort,
+		}
+	}
 	sni := opts.SNI
 	if sni == "" {
 		sni = opts.Server
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &hybridClient{
-		dialer:      d,
-		server:      srv,
-		serverAddr:  srv.String(),
-		token:       opts.Token,
+		dialer:        d,
+		server:        srv,
+		udpServer:     udpSrv,
+		serverAddr:    srv.String(),
+		udpServerAddr: udpSrv.String(),
+		token:         opts.Token,
 		sni:         sni,
 		mode:        ParseMode(opts.Mode),
 		insecure:    opts.Insecure,
@@ -257,11 +269,11 @@ func (c *hybridClient) connect(ctx context.Context) error {
 
 	var tlsErr, udpErr error
 	received := 0
-	var grace *time.Timer
-	var graceCh <-chan time.Time
-	doneGrace := false
 
-	for received < expected && !doneGrace {
+	// Instant bidirectional TCP <-> UDP failover:
+	// Return IMMEDIATELY as soon as EITHER TCP (TLS) OR UDP (QUIC) succeeds,
+	// while the second lane continues connecting asynchronously in the background.
+	for received < expected {
 		select {
 		case r := <-ch:
 			received++
@@ -270,22 +282,17 @@ func (c *hybridClient) connect(ctx context.Context) error {
 			} else {
 				udpErr = r.err
 			}
-			if r.err == nil && received < expected && grace == nil {
-				grace = time.NewTimer(1500 * time.Millisecond)
-				graceCh = grace.C
+			if r.err == nil {
+				goto connected
 			}
-		case <-graceCh:
-			doneGrace = true
 		case <-ctx.Done():
-			doneGrace = true
+			goto connected
 		}
 	}
-	if grace != nil {
-		grace.Stop()
-	}
 
+connected:
 	if !c.hasHealthyLane() {
-		return fmt.Errorf("whynet connect %s failed (tls=%v, udp=%v)", c.serverAddr, tlsErr, udpErr)
+		return fmt.Errorf("whynet connect tcp=%s udp=%s failed (tls=%v, udp=%v)", c.serverAddr, c.udpServerAddr, tlsErr, udpErr)
 	}
 
 	if rem := expected - received; rem > 0 {
@@ -424,7 +431,7 @@ func (c *hybridClient) dialTLS(ctx context.Context) error {
 
 func (c *hybridClient) dialUDP(ctx context.Context) error {
 	// Dial protected UDP socket via sing-box dialer so DNS resolution, VpnService.protect(fd), and detour all work natively.
-	udpConn, err := c.dialer.DialContext(ctx, N.NetworkUDP, c.server)
+	udpConn, err := c.dialer.DialContext(ctx, N.NetworkUDP, c.udpServer)
 	if err != nil {
 		return err
 	}
@@ -504,9 +511,9 @@ func (c *hybridClient) attachLane(l *lane) {
 }
 
 func (c *hybridClient) probeLoop() {
-	ticker := time.NewTicker(3 * time.Second)
+	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
-	const laneSilentTimeout = 10 * time.Second
+	const laneSilentTimeout = 6 * time.Second
 	sendPing := func() {
 		c.laneMu.RLock()
 		lanes := []*lane{c.tlsLane, c.udpLane}
@@ -593,6 +600,41 @@ func (c *hybridClient) sendFrame(f *Frame, raceEligible bool) error {
 		return err1
 	}
 
+	// Per-stream lane affinity: keep bulk chunks of the same stream on one healthy lane
+	// (preventing silent-drop ReorderBuffer stalls) while failing over immediately to the
+	// surviving lane whenever TCP or UDP dies!
+	p, s := c.pickLaneForFrame(tl, ul, f.StreamID)
+	if err := p.writeFrame(f); err == nil {
+		return nil
+	}
+	return s.writeFrame(f)
+}
+
+func (c *hybridClient) pickLaneForFrame(tl, ul *lane, streamID uint32) (p, s *lane) {
+	if streamID != 0 {
+		c.streamMu.RLock()
+		st := c.streams[streamID]
+		c.streamMu.RUnlock()
+		if st != nil {
+			switch st.prefLane.Load() {
+			case 1:
+				return tl, ul
+			case 2:
+				return ul, tl
+			}
+			p, s = c.pickWeightedLane(tl, ul)
+			if p.kind == laneTLS {
+				st.prefLane.Store(1)
+			} else {
+				st.prefLane.Store(2)
+			}
+			return p, s
+		}
+	}
+	return c.pickWeightedLane(tl, ul)
+}
+
+func (c *hybridClient) pickWeightedLane(tl, ul *lane) (p, s *lane) {
 	tScore, uScore := tl.score(), ul.score()
 	udpWeight := int((tScore / (tScore + uScore)) * 100.0)
 	if udpWeight < 10 {
@@ -600,16 +642,10 @@ func (c *hybridClient) sendFrame(f *Frame, raceEligible bool) error {
 	} else if udpWeight > 90 {
 		udpWeight = 90
 	}
-	var p, s *lane
 	if int(c.stripeCounter.Add(1)%100) < udpWeight {
-		p, s = ul, tl
-	} else {
-		p, s = tl, ul
+		return ul, tl
 	}
-	if err := p.writeFrame(f); err == nil {
-		return nil
-	}
-	return s.writeFrame(f)
+	return tl, ul
 }
 
 func (c *hybridClient) sendUDP(assocID uint32, targetAddr string, payload []byte) error {
@@ -853,6 +889,7 @@ type hybridStream struct {
 	nextSeq   uint32
 	writeDone bool
 	closed    atomic.Bool
+	prefLane  atomic.Int32 // 0=unset, 1=TLS, 2=UDP
 	ackOnce   sync.Once
 	ackCh     chan error
 }

@@ -223,6 +223,7 @@
     <string name="whynet_token" translatable="false">Token</string>
     <string name="whynet_mode" translatable="false">Mode</string>
     <string name="whynet_pin_sha256" translatable="false">Pin SHA256</string>
+    <string name="whynet_udp_port" translatable="false">UDP Port (0 = same as TCP)</string>
     <string name="action_hysteria" translatable="false">Hysteria</string>
     <string name="action_ssh" translatable="false">SSH</string>
     <string name="action_wireguard" translatable="false">WireGuard</string>
