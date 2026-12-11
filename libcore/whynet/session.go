@@ -53,6 +53,7 @@ type lane struct {
 	jitterNs      atomic.Int64
 	inFlight      atomic.Int64
 	lastRxNano    atomic.Int64
+	lastDataNano  atomic.Int64
 }
 
 func newLane(kind laneKind, rwc io.ReadWriteCloser, qconn quic.Connection, pconn net.PacketConn) *lane {
@@ -61,7 +62,9 @@ func newLane(kind laneKind, rwc io.ReadWriteCloser, qconn quic.Connection, pconn
 		l.bw = bufio.NewWriterSize(rwc, 128*1024)
 	}
 	l.healthy.Store(true)
-	l.lastRxNano.Store(time.Now().UnixNano())
+	now := time.Now().UnixNano()
+	l.lastRxNano.Store(now)
+	l.lastDataNano.Store(now)
 	if kind == laneUDP {
 		l.rttNs.Store(int64(20 * time.Millisecond))
 	} else {
@@ -81,6 +84,20 @@ func (l *lane) idleDuration() time.Duration {
 		return time.Hour
 	}
 	last := l.lastRxNano.Load()
+	if last <= 0 {
+		return 0
+	}
+	return time.Since(time.Unix(0, last))
+}
+
+func (l *lane) dataIdleDuration() time.Duration {
+	if l == nil {
+		return time.Hour
+	}
+	if l.activeStreams.Load() > 0 {
+		return 0
+	}
+	last := l.lastDataNano.Load()
 	if last <= 0 {
 		return 0
 	}
@@ -132,6 +149,8 @@ func (l *lane) writeFrame(f *Frame) error {
 	if err != nil {
 		l.healthy.Store(false)
 		_ = l.close()
+	} else if f.Type != TypePing && f.Type != TypePong && f.Type != TypePad {
+		l.lastDataNano.Store(time.Now().UnixNano())
 	}
 	return err
 }
@@ -206,7 +225,6 @@ type hybridClient struct {
 	streams      map[uint32]*hybridStream
 	nextStreamID atomic.Uint32
 	activeNative atomic.Int32
-	hybridRR     atomic.Uint64
 
 	udpMu       sync.RWMutex
 	udpAssocs   map[uint32]*udpPacketConn
@@ -426,16 +444,13 @@ func (c *hybridClient) maybeScaleWhyTLSPool() {
 	active := len(c.streams)
 	c.streamMu.RUnlock()
 
-	c.laneMu.RLock()
-	udpHealthy := c.udpLane.isHealthy()
-	c.laneMu.RUnlock()
-
-	// 1-to-1 stream isolation when using WhyTLS (tls mode or UDP unavailable); scale on demand in hybrid.
-	needScale := (c.mode == ModeTLS || !udpHealthy) && active >= tlsCount
-	if !needScale && active >= tlsCount*2 {
-		needScale = true
+	// Only scale the WhyTLS 1-to-1 pool when WhyTLS is actively carrying framed streams
+	// (tls mode, UDP down, or RTT-inflation melt-breaker). Keep strictly 1 silent standby
+	// WhyTLS lane while WhyUDP is serving all flows in hybrid mode.
+	if active == 0 || active < tlsCount {
+		return
 	}
-	if !needScale || !c.scalingTLS.CompareAndSwap(false, true) {
+	if !c.scalingTLS.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
@@ -651,17 +666,18 @@ func (c *hybridClient) attachLane(l *lane) {
 }
 
 func (c *hybridClient) probeLoop() {
-	sendPing := func(silentTimeout, minIdle time.Duration, shrinkIdlePool bool) {
+	sendPing := func(silentTimeout, minIdle time.Duration) {
 		c.laneMu.RLock()
 		tlsCopy := make([]*lane, len(c.tlsLanes))
 		copy(tlsCopy, c.tlsLanes)
 		ul := c.udpLane
 		c.laneMu.RUnlock()
 
-		// Auto-shrink extra WhyTLS pool lanes (>1) after 45s idle to save mobile battery.
-		if shrinkIdlePool && len(tlsCopy) > 1 {
+		// Always shrink extra WhyTLS pool lanes (>1) after 35s of zero stream activity
+		// (even while WhyUDP is busy), keeping strictly 1 silent warm standby WhyTLS lane.
+		if len(tlsCopy) > 1 {
 			for i := 1; i < len(tlsCopy); i++ {
-				if tlsCopy[i].isHealthy() && tlsCopy[i].idleDuration() > 45*time.Second {
+				if tlsCopy[i].isHealthy() && tlsCopy[i].activeStreams.Load() == 0 && tlsCopy[i].dataIdleDuration() > 35*time.Second {
 					_ = tlsCopy[i].close()
 				}
 			}
@@ -703,7 +719,7 @@ func (c *hybridClient) probeLoop() {
 		return
 	case <-t.C:
 	}
-	sendPing(10*time.Second, 0, false)
+	sendPing(10*time.Second, 0)
 
 	for {
 		c.streamMu.RLock()
@@ -726,7 +742,7 @@ func (c *hybridClient) probeLoop() {
 			timer.Stop()
 			return
 		case <-timer.C:
-			sendPing(silentTimeout, minIdle, !active)
+			sendPing(silentTimeout, minIdle)
 		}
 	}
 }
@@ -1059,20 +1075,10 @@ func (c *hybridClient) openTCP(ctx context.Context, targetAddr string) (net.Conn
 		}
 
 		if c.mode == ModeHybrid && udpOK && tlsOK {
-			c.streamMu.RLock()
-			activeTotal := len(c.streams) + int(c.activeNative.Load())
-			c.streamMu.RUnlock()
-
-			useNativeUDP := true
-			brutalEnabled := c.upMbps > 0 || c.downMbps > 0
-			if ul.score() > tl.score()*1.8 {
-				// RTT-inflation melt-breaker (peak-hour ISP UDP QoS): route cleanly to WhyTLS 1-to-1 pool!
-				useNativeUDP = false
-			} else if !brutalEnabled && activeTotal >= 2 && c.hybridRR.Add(1)%10 >= 7 {
-				// Multi-stream Hybrid 2.0 aggregation (disabled when Brutal is active so Brutal UDP
-				// does not starve concurrent WhyTLS TCP flows on the same physical bottleneck).
-				useNativeUDP = false
-			}
+			// Single-Primary Hybrid + Instant Failover (low dual-plane correlation):
+			// Route 100% of normal flows over WhyUDP while WhyTLS stays on 1 silent warm standby.
+			// Switch cleanly to WhyTLS 1-to-1 pool on RTT-inflation melt-breaker or stream open error.
+			useNativeUDP := ul.score() <= tl.score()*1.8
 
 			if useNativeUDP {
 				conn, err := c.openNativeQUICStream(ctx, ul, targetAddr)
@@ -1305,11 +1311,14 @@ type hybridStream struct {
 func (s *hybridStream) bindLane(l *lane) {
 	old := s.lanePtr.Swap(l)
 	if old != l {
+		now := time.Now().UnixNano()
 		if old != nil {
 			old.activeStreams.Add(-1)
+			old.lastDataNano.Store(now)
 		}
 		if l != nil {
 			l.activeStreams.Add(1)
+			l.lastDataNano.Store(now)
 		}
 	}
 }
