@@ -317,7 +317,7 @@ func (c *hybridClient) connect(ctx context.Context) error {
 	var tlsErr, udpErr error
 	received := 0
 
-	// Instant bidirectional WhyTLS (TCP) <-> Stealth-UDP (QUIC) failover:
+	// Instant bidirectional WhyTLS (TCP) <-> WhyUDP (QUIC) failover:
 	// Return IMMEDIATELY as soon as EITHER succeeds!
 	for received < expected {
 		select {
@@ -509,7 +509,7 @@ func (c *hybridClient) dialUDP(ctx context.Context) error {
 	basePktConn := singbufio.NewUnbindPacketConn(udpConn)
 	stealthPktConn := NewStealthPacketConn(basePktConn, c.token)
 
-	// Stealth-UDP: ZERO custom ALPN strings ("h3" only).
+	// WhyUDP: ZERO custom ALPN strings ("h3" only).
 	quicSNI := c.sni
 	if quicSNI == "" {
 		quicSNI = "localhost"
@@ -758,7 +758,7 @@ func (c *hybridClient) sendFrame(f *Frame, _ bool) error {
 		return err1
 	}
 
-	// Smart Primary / Warm-Standby across WhyTLS Pool + Stealth-UDP with instant failover!
+	// Smart Primary / Warm-Standby across WhyTLS Pool + WhyUDP with instant failover!
 	p, s := c.pickHybridLanes(tl, ul, f.StreamID)
 	if err := p.writeFrame(f); err == nil {
 		return nil
