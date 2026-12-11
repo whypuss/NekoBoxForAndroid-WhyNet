@@ -7,6 +7,7 @@ import io.nekohasekai.sagernet.database.ProxyEntity
 import io.nekohasekai.sagernet.ktx.Logs
 import io.nekohasekai.sagernet.ktx.runOnDefaultDispatcher
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import moe.matsuri.nb4a.utils.JavaUtil
 
 class ProxyInstance(profile: ProxyEntity, var service: BaseService.Interface? = null) :
@@ -56,10 +57,15 @@ class ProxyInstance(profile: ProxyEntity, var service: BaseService.Interface? = 
     }
 
     override fun close() {
-        super.close()
-        runBlocking {
-            looper?.stop()
-            looper = null
+        runCatching { super.close() }
+        val activeLooper = looper
+        looper = null
+        if (activeLooper != null) {
+            runBlocking {
+                withTimeoutOrNull(1500L) {
+                    runCatching { activeLooper.stop() }
+                }
+            }
         }
     }
 }

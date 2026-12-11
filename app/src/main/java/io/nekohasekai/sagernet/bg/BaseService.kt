@@ -80,6 +80,7 @@ class BaseService {
 
         val binder = Binder(this)
         var connectingJob: Job? = null
+        var pendingRestart = false
 
         fun changeState(s: State, msg: String? = null) {
             if (state == s && msg == null) return
@@ -236,31 +237,42 @@ class BaseService {
             DataStore.baseService = null
             DataStore.vpnService = null
 
-            if (data.state == State.Stopping) return
-            data.notification?.destroy()
+            if (data.state == State.Stopping) {
+                if (restart) data.pendingRestart = true
+                return
+            }
+            data.pendingRestart = restart
+            runCatching { data.notification?.destroy() }
             data.notification = null
             this as Service
 
             data.changeState(State.Stopping)
 
             runOnMainDispatcher {
-                data.connectingJob?.cancelAndJoin() // ensure stop connecting first
-                // we use a coroutineScope here to allow clean-up in parallel
-                coroutineScope {
-                    killProcesses()
+                try {
+                    runCatching { data.connectingJob?.cancelAndJoin() }
+                    data.connectingJob = null
+                    // Run blocking native/TUN/Go close on IO dispatcher with bounded timeout
+                    // so stopRunner can never deadlock the main thread or stick in State.Stopping.
+                    withContext(Dispatchers.IO) {
+                        withTimeoutOrNull(4000L) {
+                            runCatching { killProcesses() }.onFailure { Logs.w(it) }
+                        }
+                    }
                     val data = data
                     if (data.closeReceiverRegistered) {
-                        unregisterReceiver(data.receiver)
+                        runCatching { unregisterReceiver(data.receiver) }
                         data.closeReceiverRegistered = false
                     }
                     data.proxy = null
-                }
-
-                // change the state
-                data.changeState(State.Stopped, msg)
-                // stop the service if nothing has bound to it
-                if (restart) startRunner() else {
-                    stopSelf()
+                } finally {
+                    val shouldRestart = data.pendingRestart
+                    data.pendingRestart = false
+                    // Always transition cleanly to Stopped so future reconnects are never blocked.
+                    data.changeState(State.Stopped, msg)
+                    if (shouldRestart) startRunner() else {
+                        stopSelf()
+                    }
                 }
             }
         }
@@ -313,6 +325,10 @@ class BaseService {
             DataStore.baseService = this
 
             val data = data
+            if (data.state == State.Stopping) {
+                data.pendingRestart = true
+                return Service.START_NOT_STICKY
+            }
             if (data.state != State.Stopped) return Service.START_NOT_STICKY
             val profile = SagerDatabase.proxyDao.getById(DataStore.selectedProxy)
             this as Context
@@ -356,7 +372,7 @@ class BaseService {
             }
 
             data.changeState(State.Connecting)
-            runOnMainDispatcher {
+            data.connectingJob = runOnMainDispatcher {
                 try {
                     data.notification = createNotification(ServiceNotification.genTitle(profile))
 

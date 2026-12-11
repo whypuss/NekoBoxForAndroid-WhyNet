@@ -44,6 +44,9 @@ type Outbound struct {
 	dialer N.Dialer
 	opts   Options
 
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+
 	connectMu sync.Mutex
 	mu        sync.Mutex
 	client    *hybridClient
@@ -61,10 +64,13 @@ func NewOutbound(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag
 	if err != nil {
 		return nil, err
 	}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Outbound{
-		Adapter: outbound.NewAdapterWithDialerOptions(Type, tag, []string{N.NetworkTCP, N.NetworkUDP}, opts.DialerOptions),
-		dialer:  outboundDialer,
-		opts:    opts,
+		Adapter:    outbound.NewAdapterWithDialerOptions(Type, tag, []string{N.NetworkTCP, N.NetworkUDP}, opts.DialerOptions),
+		dialer:     outboundDialer,
+		opts:       opts,
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
 	}, nil
 }
 
@@ -106,13 +112,11 @@ func (o *Outbound) ensureClient(ctx context.Context) (*hybridClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Always bound handshake timeout so a dropped network can never deadlock connectMu.
-	dialCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		dialCtx, cancel = context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-	}
+	// Always bound handshake timeout AND cancel immediately when Outbound.Close() fires.
+	dialCtx, cancel := context.WithTimeout(o.baseCtx, 10*time.Second)
+	defer cancel()
+	stopWatch := context.AfterFunc(ctx, cancel)
+	defer stopWatch()
 	if err := cli.connect(dialCtx); err != nil {
 		_ = cli.close()
 		return nil, err
@@ -194,6 +198,9 @@ func (o *Outbound) ListenPacket(ctx context.Context, _ M.Socksaddr) (net.PacketC
 }
 
 func (o *Outbound) Close() error {
+	if o.baseCancel != nil {
+		o.baseCancel()
+	}
 	o.mu.Lock()
 	o.closed = true
 	c := o.client

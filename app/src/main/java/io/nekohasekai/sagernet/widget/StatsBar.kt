@@ -17,6 +17,7 @@ import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.ktx.*
 import io.nekohasekai.sagernet.ui.MainActivity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -30,6 +31,7 @@ class StatsBar @JvmOverloads constructor(
     private lateinit var behavior: YourBehavior
 
     var allowShow = true
+    private var stateJob: Job? = null
 
     override fun getBehavior(): YourBehavior {
         if (!this::behavior.isInitialized) behavior = YourBehavior { allowShow }
@@ -82,9 +84,12 @@ class StatsBar @JvmOverloads constructor(
 
     fun changeState(state: BaseService.State) {
         val activity = context as MainActivity
-        fun postWhenStarted(what: () -> Unit) = activity.lifecycleScope.launch(Dispatchers.Main) {
-            delay(100L)
-            activity.whenStarted { what() }
+        fun postWhenStarted(what: () -> Unit) {
+            stateJob?.cancel()
+            stateJob = activity.lifecycleScope.launch(Dispatchers.Main) {
+                delay(100L)
+                activity.whenStarted { what() }
+            }
         }
         if ((state == BaseService.State.Connected).also { hideOnScroll = it }) {
             postWhenStarted {

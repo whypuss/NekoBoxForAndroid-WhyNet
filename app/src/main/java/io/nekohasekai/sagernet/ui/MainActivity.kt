@@ -87,9 +87,21 @@ class MainActivity : ThemedActivity(),
         }
 
         binding.fab.setOnClickListener {
-            if (DataStore.serviceState.canStop) SagerNet.stopService() else connect.launch(
-                null
-            )
+            if (DataStore.serviceState.canStop) {
+                SagerNet.stopService()
+                if (connection.service == null) {
+                    // Bg process died while UI still showed connected/connecting: recover cleanly.
+                    changeState(BaseService.State.Stopped)
+                    connection.disconnect(this)
+                    connection.connect(this, this)
+                }
+            } else {
+                if (connection.service == null) {
+                    connection.disconnect(this)
+                    connection.connect(this, this)
+                }
+                connect.launch(null)
+            }
         }
         binding.stats.setOnClickListener { if (DataStore.serviceState.connected) binding.stats.testConnection() }
 
@@ -362,9 +374,10 @@ class MainActivity : ThemedActivity(),
         msg: String? = null,
         animate: Boolean = false,
     ) {
+        val previousState = DataStore.serviceState
         DataStore.serviceState = state
 
-        binding.fab.changeState(state, DataStore.serviceState, animate)
+        binding.fab.changeState(state, previousState, animate)
         binding.stats.changeState(state)
         if (msg != null) snackbar(getString(R.string.vpn_error, msg)).show()
     }
@@ -437,7 +450,12 @@ class MainActivity : ThemedActivity(),
     }
 
     override fun onStart() {
-        connection.updateConnectionId(SagerConnection.CONNECTION_ID_MAIN_ACTIVITY_FOREGROUND)
+        if (connection.service == null) {
+            connection.disconnect(this)
+            connection.connect(this, this)
+        } else {
+            connection.updateConnectionId(SagerConnection.CONNECTION_ID_MAIN_ACTIVITY_FOREGROUND)
+        }
         super.onStart()
     }
 

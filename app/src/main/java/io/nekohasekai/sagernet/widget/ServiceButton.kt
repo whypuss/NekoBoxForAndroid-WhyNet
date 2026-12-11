@@ -114,14 +114,15 @@ class ServiceButton @JvmOverloads constructor(
             BaseService.State.Stopping -> {
                 changeState(iconStopping, animate && previousState == BaseService.State.Connected)
             }
-            else -> changeState(iconStopped, animate)
+            else -> changeState(iconStopped, animate && previousState == BaseService.State.Stopping)
         }
         checked = state == BaseService.State.Connected
         refreshDrawableState()
         val description = context.getText(if (state.canStop) R.string.stop else R.string.connect)
         contentDescription = description
         TooltipCompat.setTooltipText(this, description)
-        val enabled = state.canStop || state == BaseService.State.Stopped
+        // Allow tapping FAB in Idle too (e.g. after :bg process dies) so user is never locked out of reconnecting.
+        val enabled = state.canStop || state == BaseService.State.Stopped || state == BaseService.State.Idle
         isEnabled = enabled
         if (Build.VERSION.SDK_INT >= 24) pointerIcon = PointerIcon.getSystemIcon(
             context,
