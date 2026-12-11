@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -34,6 +35,8 @@ type Options struct {
 func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[Options](registry, Type, NewOutbound)
 }
+
+var _ adapter.InterfaceUpdateListener = (*Outbound)(nil)
 
 type Outbound struct {
 	outbound.Adapter
@@ -102,7 +105,14 @@ func (o *Outbound) ensureClient(ctx context.Context) (*hybridClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := cli.connect(ctx); err != nil {
+	// Always bound handshake timeout so a dropped network can never deadlock connectMu.
+	dialCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		dialCtx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+	}
+	if err := cli.connect(dialCtx); err != nil {
 		_ = cli.close()
 		return nil, err
 	}
@@ -118,10 +128,47 @@ func (o *Outbound) ensureClient(ctx context.Context) (*hybridClient, error) {
 	return cli, nil
 }
 
+func (o *Outbound) invalidateClient(cli *hybridClient) {
+	o.mu.Lock()
+	if o.client == cli {
+		o.client = nil
+	}
+	o.mu.Unlock()
+	if cli != nil {
+		_ = cli.close()
+	}
+}
+
+// InterfaceUpdated implements adapter.InterfaceUpdateListener so sing-box resets
+// stale WhyNet sockets immediately when Android switches Wi-Fi <-> 5G/4G or wakes up.
+func (o *Outbound) InterfaceUpdated() {
+	o.mu.Lock()
+	c := o.client
+	o.client = nil
+	o.mu.Unlock()
+	if c != nil {
+		_ = c.close()
+	}
+}
+
 func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
 		cli, err := o.ensureClient(ctx)
+		if err != nil {
+			return nil, err
+		}
+		conn, err := cli.openTCP(ctx, destination.String())
+		if err == nil {
+			return conn, nil
+		}
+		// If the session broke mid-dial (e.g. after disconnect/sleep/NAT drop), transparently reconnect once!
+		var remErr *remoteOpenError
+		if errors.As(err, &remErr) || ctx.Err() != nil {
+			return nil, err
+		}
+		o.invalidateClient(cli)
+		cli, err = o.ensureClient(ctx)
 		if err != nil {
 			return nil, err
 		}

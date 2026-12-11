@@ -41,22 +41,41 @@ type lane struct {
 	pktConn  net.PacketConn
 	writeMu  sync.Mutex
 
-	healthy  atomic.Bool
-	closed   atomic.Bool
-	rttNs    atomic.Int64
-	jitterNs atomic.Int64
-	inFlight atomic.Int64
+	healthy    atomic.Bool
+	closed     atomic.Bool
+	rttNs      atomic.Int64
+	jitterNs   atomic.Int64
+	inFlight   atomic.Int64
+	lastRxNano atomic.Int64
 }
 
 func newLane(kind laneKind, rwc io.ReadWriteCloser, qconn quic.Connection, pconn net.PacketConn) *lane {
 	l := &lane{kind: kind, rwc: rwc, quicConn: qconn, pktConn: pconn}
 	l.healthy.Store(true)
+	l.lastRxNano.Store(time.Now().UnixNano())
 	if kind == laneUDP {
 		l.rttNs.Store(int64(20 * time.Millisecond))
 	} else {
 		l.rttNs.Store(int64(25 * time.Millisecond))
 	}
 	return l
+}
+
+func (l *lane) touchRx() {
+	if l != nil {
+		l.lastRxNano.Store(time.Now().UnixNano())
+	}
+}
+
+func (l *lane) idleDuration() time.Duration {
+	if l == nil {
+		return time.Hour
+	}
+	last := l.lastRxNano.Load()
+	if last <= 0 {
+		return 0
+	}
+	return time.Since(time.Unix(0, last))
 }
 
 func (l *lane) isHealthy() bool { return l != nil && l.healthy.Load() && !l.closed.Load() }
@@ -85,10 +104,17 @@ func (l *lane) writeFrame(f *Frame) error {
 	defer l.inFlight.Add(-sz)
 
 	l.writeMu.Lock()
+	if wd, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		_ = wd.SetWriteDeadline(time.Now().Add(8 * time.Second))
+	}
 	err := WriteFrame(l.rwc, f)
+	if wd, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		_ = wd.SetWriteDeadline(time.Time{})
+	}
 	l.writeMu.Unlock()
 	if err != nil {
 		l.healthy.Store(false)
+		_ = l.close()
 	}
 	return err
 }
@@ -480,6 +506,7 @@ func (c *hybridClient) attachLane(l *lane) {
 func (c *hybridClient) probeLoop() {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
+	const laneSilentTimeout = 10 * time.Second
 	sendPing := func() {
 		c.laneMu.RLock()
 		lanes := []*lane{c.tlsLane, c.udpLane}
@@ -488,8 +515,16 @@ func (c *hybridClient) probeLoop() {
 		binary.BigEndian.PutUint64(ts[:], uint64(time.Now().UnixNano()))
 		ping := &Frame{Version: Version1, Type: TypePing, Flags: FlagHighPrio, Payload: ts[:]}
 		for _, l := range lanes {
-			if l.isHealthy() {
-				_ = l.writeFrame(ping)
+			if !l.isHealthy() {
+				continue
+			}
+			// Reap half-open zombie lanes (e.g. Wi-Fi <-> 5G switch or NAT idle drop).
+			if l.idleDuration() > laneSilentTimeout {
+				_ = l.close()
+				continue
+			}
+			if err := l.writeFrame(ping); err != nil {
+				_ = l.close()
 			}
 		}
 	}
@@ -604,7 +639,17 @@ func (c *hybridClient) readLoop(l *lane) {
 		} else if l.kind == laneUDP && c.udpLane == l {
 			c.udpLane = nil
 		}
+		anyLeft := c.tlsLane.isHealthy() || c.udpLane.isHealthy()
 		c.laneMu.Unlock()
+		if !anyLeft {
+			// Both lanes died: unblock all pending/active streams immediately so DialContext can reconnect cleanly.
+			c.streamMu.Lock()
+			for id, st := range c.streams {
+				st.closeLocal(errSessionBroken)
+				delete(c.streams, id)
+			}
+			c.streamMu.Unlock()
+		}
 		c.signalRedial(l.kind)
 	}()
 	for {
@@ -612,6 +657,7 @@ func (c *hybridClient) readLoop(l *lane) {
 		if err != nil {
 			return
 		}
+		l.touchRx()
 		switch f.Type {
 		case TypePing:
 			_ = l.writeFrame(&Frame{Version: Version1, Type: TypePong, Flags: FlagHighPrio, Payload: f.Payload})
@@ -631,7 +677,7 @@ func (c *hybridClient) readLoop(l *lane) {
 					if len(f.Payload) > 1 {
 						msg = string(f.Payload[1:])
 					}
-					ackErr = errors.New(msg)
+					ackErr = &remoteOpenError{msg: msg}
 				}
 				st.deliverAck(ackErr)
 			}
@@ -689,6 +735,14 @@ func (c *hybridClient) deliverUDP(raw []byte) {
 	}
 }
 
+var errSessionBroken = errors.New("whynet session disconnected")
+
+type remoteOpenError struct {
+	msg string
+}
+
+func (e *remoteOpenError) Error() string { return e.msg }
+
 func (c *hybridClient) openTCP(ctx context.Context, targetAddr string) (net.Conn, error) {
 	enc, err := EncodeAddr(targetAddr)
 	if err != nil {
@@ -714,8 +768,11 @@ func (c *hybridClient) openTCP(ctx context.Context, targetAddr string) (net.Conn
 		Payload:  enc,
 	}, true); err != nil {
 		c.removeStream(id)
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errSessionBroken, err)
 	}
+
+	openTimer := time.NewTimer(10 * time.Second)
+	defer openTimer.Stop()
 
 	select {
 	case err := <-st.ackCh:
@@ -724,13 +781,17 @@ func (c *hybridClient) openTCP(ctx context.Context, targetAddr string) (net.Conn
 			return nil, err
 		}
 		return st, nil
+	case <-openTimer.C:
+		c.removeStream(id)
+		_ = c.close()
+		return nil, fmt.Errorf("%w: open ack timeout", errSessionBroken)
 	case <-ctx.Done():
 		c.removeStream(id)
 		_ = c.sendFrame(&Frame{Version: Version1, Type: TypeRst, StreamID: id}, false)
 		return nil, ctx.Err()
 	case <-c.ctx.Done():
 		c.removeStream(id)
-		return nil, io.ErrClosedPipe
+		return nil, errSessionBroken
 	}
 }
 
