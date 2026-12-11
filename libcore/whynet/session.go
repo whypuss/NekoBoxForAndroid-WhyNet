@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,9 +21,9 @@ import (
 )
 
 const (
-	SmallPacketRaceThreshold = 512
-	StreamChunkSize          = 32 * 1024
-	MaxQUICDatagramPayload   = 1150
+	MaxTLSPoolSize         = 4
+	StreamChunkSize        = 32 * 1024
+	MaxQUICDatagramPayload = 1150
 )
 
 type laneKind string
@@ -170,16 +170,19 @@ type hybridClient struct {
 	pinSHA256     string
 	upMbps        uint32
 	downMbps      uint32
+	padProfile    WhyTLSPadProfile
 
 	id     [SessionIDSize]byte
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	laneMu  sync.RWMutex
-	tlsLane *lane
-	udpLane *lane
+	laneMu   sync.RWMutex
+	tlsLanes []*lane // Parallel WhyTLS connection pool (up to MaxTLSPoolSize)
+	udpLane  *lane
 
 	stripeCounter atomic.Uint64
+	tlsRR         atomic.Uint64
+	scalingTLS    atomic.Bool
 
 	streamMu     sync.RWMutex
 	streams      map[uint32]*hybridStream
@@ -208,10 +211,8 @@ func newHybridClient(d N.Dialer, opts Options) (*hybridClient, error) {
 			Port: opts.UDPPort,
 		}
 	}
-	sni := opts.SNI
-	if sni == "" {
-		sni = opts.Server
-	}
+	// WhyTLS Zero-SNI by default: leave SNI empty unless user explicitly configured one!
+	sni := strings.TrimSpace(opts.SNI)
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &hybridClient{
 		dialer:        d,
@@ -220,19 +221,20 @@ func newHybridClient(d N.Dialer, opts Options) (*hybridClient, error) {
 		serverAddr:    srv.String(),
 		udpServerAddr: udpSrv.String(),
 		token:         opts.Token,
-		sni:         sni,
-		mode:        ParseMode(opts.Mode),
-		insecure:    opts.Insecure,
-		pinSHA256:   opts.PinSHA256,
-		upMbps:      opts.UpMbps,
-		downMbps:    opts.DownMbps,
-		id:          sid,
-		ctx:         ctx,
-		cancel:      cancel,
-		streams:     make(map[uint32]*hybridStream),
-		udpAssocs:   make(map[uint32]*udpPacketConn),
-		redialTLSCh: make(chan struct{}, 1),
-		redialUDPCh: make(chan struct{}, 1),
+		sni:           sni,
+		mode:          ParseMode(opts.Mode),
+		insecure:      opts.Insecure,
+		pinSHA256:     opts.PinSHA256,
+		upMbps:        opts.UpMbps,
+		downMbps:      opts.DownMbps,
+		padProfile:    NewWhyTLSPadProfile(opts.Token, sid),
+		id:            sid,
+		ctx:           ctx,
+		cancel:        cancel,
+		streams:       make(map[uint32]*hybridStream),
+		udpAssocs:     make(map[uint32]*udpPacketConn),
+		redialTLSCh:   make(chan struct{}, 1),
+		redialUDPCh:   make(chan struct{}, 1),
 	}
 	c.nextStreamID.Store(1)
 	return c, nil
@@ -240,9 +242,55 @@ func newHybridClient(d N.Dialer, opts Options) (*hybridClient, error) {
 
 func (c *hybridClient) idHex() string { return hex.EncodeToString(c.id[:]) }
 
+func (c *hybridClient) tlsLaneCount() int {
+	c.laneMu.RLock()
+	n := 0
+	for _, l := range c.tlsLanes {
+		if l.isHealthy() {
+			n++
+		}
+	}
+	c.laneMu.RUnlock()
+	return n
+}
+
+func (c *hybridClient) pickBestTLSLaneLocked() *lane {
+	var healthy []*lane
+	for _, l := range c.tlsLanes {
+		if l.isHealthy() {
+			healthy = append(healthy, l)
+		}
+	}
+	if len(healthy) == 0 {
+		return nil
+	}
+	if len(healthy) == 1 {
+		return healthy[0]
+	}
+	start := int(c.tlsRR.Add(1) % uint64(len(healthy)))
+	best := healthy[start]
+	bestScore := best.score()
+	for i := 1; i < len(healthy); i++ {
+		cand := healthy[(start+i)%len(healthy)]
+		if sc := cand.score(); sc < bestScore {
+			best = cand
+			bestScore = sc
+		}
+	}
+	return best
+}
+
 func (c *hybridClient) hasHealthyLane() bool {
 	c.laneMu.RLock()
-	ok := c.tlsLane.isHealthy() || c.udpLane.isHealthy()
+	ok := c.udpLane.isHealthy()
+	if !ok {
+		for _, tl := range c.tlsLanes {
+			if tl.isHealthy() {
+				ok = true
+				break
+			}
+		}
+	}
 	c.laneMu.RUnlock()
 	return ok
 }
@@ -269,9 +317,8 @@ func (c *hybridClient) connect(ctx context.Context) error {
 	var tlsErr, udpErr error
 	received := 0
 
-	// Instant bidirectional TCP <-> UDP failover:
-	// Return IMMEDIATELY as soon as EITHER TCP (TLS) OR UDP (QUIC) succeeds,
-	// while the second lane continues connecting asynchronously in the background.
+	// Instant bidirectional WhyTLS (TCP) <-> Stealth-UDP (QUIC) failover:
+	// Return IMMEDIATELY as soon as EITHER succeeds!
 	for received < expected {
 		select {
 		case r := <-ch:
@@ -291,7 +338,7 @@ func (c *hybridClient) connect(ctx context.Context) error {
 
 connected:
 	if !c.hasHealthyLane() {
-		return fmt.Errorf("whynet connect tcp=%s udp=%s failed (tls=%v, udp=%v)", c.serverAddr, c.udpServerAddr, tlsErr, udpErr)
+		return fmt.Errorf("whynet connect tcp=%s udp=%s failed (whytls=%v, udp=%v)", c.serverAddr, c.udpServerAddr, tlsErr, udpErr)
 	}
 
 	if rem := expected - received; rem > 0 {
@@ -330,6 +377,9 @@ func (c *hybridClient) signalRedial(k laneKind) {
 		return
 	}
 	if k == laneTLS {
+		if c.tlsLaneCount() > 0 {
+			return
+		}
 		select {
 		case c.redialTLSCh <- struct{}{}:
 		default:
@@ -340,6 +390,34 @@ func (c *hybridClient) signalRedial(k laneKind) {
 		default:
 		}
 	}
+}
+
+func (c *hybridClient) maybeScaleWhyTLSPool() {
+	tlsCount := c.tlsLaneCount()
+	if tlsCount == 0 || tlsCount >= MaxTLSPoolSize || c.closed.Load() {
+		return
+	}
+	c.streamMu.RLock()
+	active := len(c.streams)
+	c.streamMu.RUnlock()
+
+	c.laneMu.RLock()
+	udpHealthy := c.udpLane.isHealthy()
+	c.laneMu.RUnlock()
+
+	needScale := (c.mode == ModeTLS || !udpHealthy) && active >= tlsCount*2
+	if !needScale && active >= tlsCount*4 {
+		needScale = true
+	}
+	if !needScale || !c.scalingTLS.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer c.scalingTLS.Store(false)
+		dctx, cancel := context.WithTimeout(c.ctx, 8*time.Second)
+		defer cancel()
+		_ = c.dialTLS(dctx)
+	}()
 }
 
 func (c *hybridClient) redialLoop(k laneKind, ch <-chan struct{}) {
@@ -387,9 +465,8 @@ func (c *hybridClient) dialTLS(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// WhyNet v2 Stealth-Turbo: Chrome uTLS fingerprint + hidden 32-byte Stealth SessionID
-	// (passes REALITY-grade TCP Stealth Gate with ZERO custom ALPN strings).
-	conn, err := DialStealthTLS(ctx, rawConn, c.sni, c.token, c.insecure, c.pinSHA256)
+	// WhyTLS: Zero-SNI Chrome uTLS + hidden 32-byte anti-replay SessionID HMAC!
+	conn, err := DialWhyTLS(ctx, rawConn, c.sni, c.token, c.insecure, c.pinSHA256)
 	if err != nil {
 		_ = rawConn.Close()
 		return err
@@ -405,39 +482,26 @@ func (c *hybridClient) dialTLS(ctx context.Context) error {
 		UpMbps:     c.upMbps,
 		DownMbps:   c.downMbps,
 	}
-	req := fmt.Sprintf(
-		"POST /api/v2/sync HTTP/1.1\r\n"+
-			"Host: %s\r\n"+
-			"User-Agent: Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36\r\n"+
-			"Content-Type: application/octet-stream\r\n"+
-			"X-Session-Token: %s\r\n"+
-			"X-Request-Padding: %s\r\n\r\n",
-		c.sni,
-		hex.EncodeToString(EncodeHello(hello)),
-		RandHex(16+RandIntn(48)),
-	)
-	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
-	if _, err := io.WriteString(conn, req); err != nil {
+	// Zero-Extra-RTT Pipelined Binary Hello (no HTTP POST/200 OK round-trip!).
+	helloPad := 32 + RandIntn(97)
+	_ = conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+	if err := WriteFrame(conn, &Frame{
+		Version: Version2,
+		Type:    TypeHello,
+		Flags:   FlagPadded,
+		Payload: WrapPaddedPayload(EncodeHello(hello), helloPad),
+	}); err != nil {
 		_ = conn.Close()
 		return err
 	}
+	_ = conn.SetWriteDeadline(time.Time{})
+
 	br := bufio.NewReaderSize(conn, 64*1024)
-	resp, err := http.ReadResponse(br, nil)
-	if err != nil {
-		_ = conn.Close()
-		return err
-	}
-	_ = conn.SetDeadline(time.Time{})
-	if resp.StatusCode != http.StatusOK {
-		_ = conn.Close()
-		return fmt.Errorf("whynet v2 tls stealth handshake rejected: HTTP %d", resp.StatusCode)
-	}
 	c.attachLane(newLane(laneTLS, &bufferedConn{Conn: conn, br: br}, nil, nil))
 	return nil
 }
 
 func (c *hybridClient) dialUDP(ctx context.Context) error {
-	// Dial protected UDP socket via sing-box dialer so DNS resolution, VpnService.protect(fd), and detour all work natively.
 	udpConn, err := c.dialer.DialContext(ctx, N.NetworkUDP, c.udpServer)
 	if err != nil {
 		return err
@@ -445,8 +509,12 @@ func (c *hybridClient) dialUDP(ctx context.Context) error {
 	basePktConn := singbufio.NewUnbindPacketConn(udpConn)
 	stealthPktConn := NewStealthPacketConn(basePktConn, c.token)
 
-	// ZERO custom ALPN strings ("h3" only).
-	tlsConf := BuildClientTLSConfig(c.sni, c.insecure, c.pinSHA256, []string{"h3"})
+	// Stealth-UDP: ZERO custom ALPN strings ("h3" only).
+	quicSNI := c.sni
+	if quicSNI == "" {
+		quicSNI = "localhost"
+	}
+	tlsConf := BuildClientTLSConfig(quicSNI, c.insecure || c.sni == "", c.pinSHA256, []string{"h3"})
 	qcfg := &quic.Config{
 		HandshakeIdleTimeout:           8 * time.Second,
 		MaxIdleTimeout:                 60 * time.Second,
@@ -507,18 +575,28 @@ func (c *hybridClient) attachLane(l *lane) {
 		_ = l.close()
 		return
 	}
+	var evicted *lane
 	c.laneMu.Lock()
-	var old *lane
 	if l.kind == laneTLS {
-		old = c.tlsLane
-		c.tlsLane = l
+		alive := c.tlsLanes[:0]
+		for _, existing := range c.tlsLanes {
+			if existing.isHealthy() && existing != l {
+				alive = append(alive, existing)
+			}
+		}
+		alive = append(alive, l)
+		if len(alive) > MaxTLSPoolSize {
+			evicted = alive[0]
+			alive = alive[1:]
+		}
+		c.tlsLanes = alive
 	} else {
-		old = c.udpLane
+		evicted = c.udpLane
 		c.udpLane = l
 	}
 	c.laneMu.Unlock()
-	if old != nil && old != l {
-		_ = old.close()
+	if evicted != nil && evicted != l {
+		_ = evicted.close()
 	}
 	go c.readLoop(l)
 	if l.quicConn != nil {
@@ -527,11 +605,24 @@ func (c *hybridClient) attachLane(l *lane) {
 }
 
 func (c *hybridClient) probeLoop() {
-	sendPing := func(silentTimeout, minIdle time.Duration) {
+	sendPing := func(silentTimeout, minIdle time.Duration, shrinkIdlePool bool) {
 		c.laneMu.RLock()
-		lanes := []*lane{c.tlsLane, c.udpLane}
+		tlsCopy := make([]*lane, len(c.tlsLanes))
+		copy(tlsCopy, c.tlsLanes)
+		ul := c.udpLane
 		c.laneMu.RUnlock()
-		for _, l := range lanes {
+
+		// Auto-shrink extra WhyTLS pool lanes (>1) after 45s idle to save mobile battery.
+		if shrinkIdlePool && len(tlsCopy) > 1 {
+			for i := 1; i < len(tlsCopy); i++ {
+				if tlsCopy[i].isHealthy() && tlsCopy[i].idleDuration() > 45*time.Second {
+					_ = tlsCopy[i].close()
+				}
+			}
+		}
+
+		all := append(tlsCopy, ul)
+		for _, l := range all {
 			if !l.isHealthy() {
 				continue
 			}
@@ -566,7 +657,7 @@ func (c *hybridClient) probeLoop() {
 		return
 	case <-t.C:
 	}
-	sendPing(10*time.Second, 0)
+	sendPing(10*time.Second, 0, false)
 
 	for {
 		c.streamMu.RLock()
@@ -589,17 +680,18 @@ func (c *hybridClient) probeLoop() {
 			timer.Stop()
 			return
 		case <-timer.C:
-			sendPing(silentTimeout, minIdle)
+			sendPing(silentTimeout, minIdle, !active)
 		}
 	}
 }
 
-func (c *hybridClient) sendFrame(f *Frame, raceEligible bool) error {
+func (c *hybridClient) sendFrame(f *Frame, _ bool) error {
 	if c.closed.Load() {
 		return io.ErrClosedPipe
 	}
 	c.laneMu.RLock()
-	tl, ul := c.tlsLane, c.udpLane
+	tl := c.pickBestTLSLaneLocked()
+	ul := c.udpLane
 	c.laneMu.RUnlock()
 
 	tlsOK := tl.isHealthy()
@@ -609,9 +701,19 @@ func (c *hybridClient) sendFrame(f *Frame, raceEligible bool) error {
 	}
 	if c.mode == ModeTLS {
 		if !tlsOK {
-			return errors.New("whynet: tls lane unavailable")
+			return errors.New("whynet: whytls lane unavailable")
 		}
-		return tl.writeFrame(f)
+		p := c.pickStreamOrPoolLane(tl, nil, f.StreamID)
+		if err := p.writeFrame(f); err == nil {
+			return nil
+		}
+		c.laneMu.RLock()
+		alt := c.pickBestTLSLaneLocked()
+		c.laneMu.RUnlock()
+		if alt.isHealthy() && alt != p {
+			return alt.writeFrame(f)
+		}
+		return errors.New("whynet: whytls write failed")
 	}
 	if c.mode == ModeUDP {
 		if udpOK {
@@ -622,10 +724,20 @@ func (c *hybridClient) sendFrame(f *Frame, raceEligible bool) error {
 		if tlsOK {
 			return tl.writeFrame(f)
 		}
-		return errors.New("whynet: udp/tls lanes unavailable")
+		return errors.New("whynet: udp/whytls lanes unavailable")
 	}
 	if tlsOK && !udpOK {
-		return tl.writeFrame(f)
+		p := c.pickStreamOrPoolLane(tl, nil, f.StreamID)
+		if err := p.writeFrame(f); err == nil {
+			return nil
+		}
+		c.laneMu.RLock()
+		alt := c.pickBestTLSLaneLocked()
+		c.laneMu.RUnlock()
+		if alt.isHealthy() && alt != p {
+			return alt.writeFrame(f)
+		}
+		return errors.New("whynet: whytls fallback write failed")
 	}
 	if udpOK && !tlsOK {
 		return ul.writeFrame(f)
@@ -646,32 +758,61 @@ func (c *hybridClient) sendFrame(f *Frame, raceEligible bool) error {
 		return err1
 	}
 
-	// Smart Primary / Warm-Standby with per-stream lane affinity and instant failover!
-	p, s := c.pickLaneForFrame(tl, ul, f.StreamID)
+	// Smart Primary / Warm-Standby across WhyTLS Pool + Stealth-UDP with instant failover!
+	p, s := c.pickHybridLanes(tl, ul, f.StreamID)
 	if err := p.writeFrame(f); err == nil {
 		return nil
 	}
-	return s.writeFrame(f)
+	if s.isHealthy() {
+		return s.writeFrame(f)
+	}
+	return errors.New("whynet: failover write failed")
 }
 
-func (c *hybridClient) pickLaneForFrame(tl, ul *lane, streamID uint32) (p, s *lane) {
+func (c *hybridClient) pickStreamOrPoolLane(tl, ul *lane, streamID uint32) *lane {
 	if streamID != 0 {
 		c.streamMu.RLock()
 		st := c.streams[streamID]
 		c.streamMu.RUnlock()
 		if st != nil {
-			switch st.prefLane.Load() {
-			case 1:
-				return tl, ul
-			case 2:
-				return ul, tl
+			if bound := st.lanePtr.Load(); bound.isHealthy() {
+				if ul == nil && bound.kind == laneTLS {
+					return bound
+				}
+				if ul != nil {
+					return bound
+				}
+			}
+			chosen := tl
+			if chosen == nil {
+				chosen = ul
+			}
+			if chosen != nil {
+				st.lanePtr.Store(chosen)
+			}
+			return chosen
+		}
+	}
+	if tl != nil {
+		return tl
+	}
+	return ul
+}
+
+func (c *hybridClient) pickHybridLanes(tl, ul *lane, streamID uint32) (p, s *lane) {
+	if streamID != 0 {
+		c.streamMu.RLock()
+		st := c.streams[streamID]
+		c.streamMu.RUnlock()
+		if st != nil {
+			if bound := st.lanePtr.Load(); bound.isHealthy() {
+				if bound.kind == laneUDP {
+					return bound, tl
+				}
+				return bound, ul
 			}
 			p, s = c.pickWeightedLane(tl, ul)
-			if p.kind == laneTLS {
-				st.prefLane.Store(1)
-			} else {
-				st.prefLane.Store(2)
-			}
+			st.lanePtr.Store(p)
 			return p, s
 		}
 	}
@@ -680,7 +821,6 @@ func (c *hybridClient) pickLaneForFrame(tl, ul *lane, streamID uint32) (p, s *la
 
 func (c *hybridClient) pickWeightedLane(tl, ul *lane) (p, s *lane) {
 	tScore, uScore := tl.score(), ul.score()
-	// Automatic ISP UDP-QoS evasion: shift new streams to TCP if UDP degrades > 1.8x TCP.
 	if uScore > tScore*1.8 {
 		return tl, ul
 	}
@@ -714,22 +854,27 @@ func (c *hybridClient) sendUDP(assocID uint32, targetAddr string, payload []byte
 			}
 		}
 	}
-	return c.sendFrame(&Frame{Version: Version1, Type: TypeUDPData, Flags: FlagHighPrio, Payload: packed}, false)
+	return c.sendFrame(&Frame{Version: Version2, Type: TypeUDPData, Flags: FlagHighPrio, Payload: packed}, false)
 }
 
 func (c *hybridClient) readLoop(l *lane) {
 	defer func() {
 		_ = l.close()
 		c.laneMu.Lock()
-		if l.kind == laneTLS && c.tlsLane == l {
-			c.tlsLane = nil
+		if l.kind == laneTLS {
+			alive := c.tlsLanes[:0]
+			for _, existing := range c.tlsLanes {
+				if existing != l && existing.isHealthy() {
+					alive = append(alive, existing)
+				}
+			}
+			c.tlsLanes = alive
 		} else if l.kind == laneUDP && c.udpLane == l {
 			c.udpLane = nil
 		}
-		anyLeft := c.tlsLane.isHealthy() || c.udpLane.isHealthy()
+		anyLeft := c.udpLane.isHealthy() || len(c.tlsLanes) > 0
 		c.laneMu.Unlock()
 		if !anyLeft {
-			// Both lanes died: unblock all pending/active streams immediately so DialContext can reconnect cleanly.
 			c.streamMu.Lock()
 			for id, st := range c.streams {
 				st.closeLocal(errSessionBroken)
@@ -746,6 +891,8 @@ func (c *hybridClient) readLoop(l *lane) {
 		}
 		l.touchRx()
 		switch f.Type {
+		case TypeHelloAck:
+			continue
 		case TypePing:
 			padLen := 24 + RandIntn(73)
 			_ = l.writeFrame(&Frame{
@@ -839,6 +986,8 @@ type remoteOpenError struct {
 func (e *remoteOpenError) Error() string { return e.msg }
 
 func (c *hybridClient) openTCP(ctx context.Context, targetAddr string) (net.Conn, error) {
+	c.maybeScaleWhyTLSPool()
+
 	enc, err := EncodeAddr(targetAddr)
 	if err != nil {
 		return nil, err
@@ -855,7 +1004,16 @@ func (c *hybridClient) openTCP(ctx context.Context, targetAddr string) (net.Conn
 	c.streams[id] = st
 	c.streamMu.Unlock()
 
-	openPad := 32 + RandIntn(129)
+	if c.padProfile.ChaffProb > 0 && RandIntn(100) < c.padProfile.ChaffProb {
+		chaff := make([]byte, 32+RandIntn(160))
+		_ = c.sendFrame(&Frame{
+			Version: Version2,
+			Type:    TypePad,
+			Payload: chaff,
+		}, false)
+	}
+
+	openPad := c.padProfile.MinPad + RandIntn(129)
 	if err := c.sendFrame(&Frame{
 		Version:  Version2,
 		Type:     TypeOpenTCP,
@@ -883,7 +1041,7 @@ func (c *hybridClient) openTCP(ctx context.Context, targetAddr string) (net.Conn
 		return nil, fmt.Errorf("%w: open ack timeout", errSessionBroken)
 	case <-ctx.Done():
 		c.removeStream(id)
-		_ = c.sendFrame(&Frame{Version: Version1, Type: TypeRst, StreamID: id}, false)
+		_ = c.sendFrame(&Frame{Version: Version2, Type: TypeRst, StreamID: id}, false)
 		return nil, ctx.Err()
 	case <-c.ctx.Done():
 		c.removeStream(id)
@@ -917,11 +1075,15 @@ func (c *hybridClient) close() error {
 	}
 	c.cancel()
 	c.laneMu.Lock()
-	tl, ul := c.tlsLane, c.udpLane
-	c.tlsLane, c.udpLane = nil, nil
+	tlsCopy := c.tlsLanes
+	ul := c.udpLane
+	c.tlsLanes = nil
+	c.udpLane = nil
 	c.laneMu.Unlock()
-	if tl != nil {
-		_ = tl.close()
+	for _, tl := range tlsCopy {
+		if tl != nil {
+			_ = tl.close()
+		}
 	}
 	if ul != nil {
 		_ = ul.close()
@@ -950,7 +1112,7 @@ type hybridStream struct {
 	framesSent uint32
 	writeDone  bool
 	closed     atomic.Bool
-	prefLane   atomic.Int32 // 0=unset, 1=TLS, 2=UDP
+	lanePtr    atomic.Pointer[lane]
 	ackOnce    sync.Once
 	ackCh      chan error
 }
@@ -970,12 +1132,21 @@ func (s *hybridStream) Write(p []byte) (int, error) {
 	if s.writeDone || s.closed.Load() {
 		return 0, io.ErrClosedPipe
 	}
+	prof := s.client.padProfile
 	written := 0
 	for len(p) > 0 {
 		n := len(p)
 		if n > StreamChunkSize {
 			n = StreamChunkSize
 		}
+		// WhyTLS Dynamic First-Packet Uneven Splitting.
+		if s.framesSent == 0 && prof.SplitFirst && n >= 400 && n <= 1500 {
+			splitAt := 120 + RandIntn(n-240)
+			if splitAt > 80 && splitAt < n-80 {
+				n = splitAt
+			}
+		}
+
 		chunk := make([]byte, n)
 		copy(chunk, p[:n])
 		seq := s.nextSeq
@@ -985,13 +1156,15 @@ func (s *hybridStream) Write(p []byte) (int, error) {
 
 		flags := byte(0)
 		payload := chunk
-		// Anti-TLS-in-TLS Smart Padding: first 8 frames only; zero bulk overhead on frames 9+!
-		if fIdx < 8 && n >= 160 && n <= 2048 {
-			var padLen int
-			if n <= 900 {
-				padLen = 64 + RandIntn(257)
-			} else {
-				padLen = 32 + RandIntn(113)
+		// Per-session dynamic Anti-TLS-in-TLS Padding (first StopFrames only; ZERO bulk overhead after!).
+		if fIdx < prof.StopFrames && n >= 80 && n <= 2048 {
+			span := prof.MaxPad - prof.MinPad
+			if span < 32 {
+				span = 32
+			}
+			padLen := prof.MinPad + RandIntn(span)
+			if n > 900 && padLen > 160 {
+				padLen = 48 + RandIntn(113)
 			}
 			payload = WrapPaddedPayload(chunk, padLen)
 			flags |= FlagPadded
@@ -1022,7 +1195,7 @@ func (s *hybridStream) CloseWrite() error {
 	s.writeDone = true
 	finSeq := s.nextSeq
 	s.writeMu.Unlock()
-	return s.client.sendFrame(&Frame{Version: Version1, Type: TypeFin, Flags: FlagEOF, StreamID: s.id, Seq: finSeq}, true)
+	return s.client.sendFrame(&Frame{Version: Version2, Type: TypeFin, Flags: FlagEOF, StreamID: s.id, Seq: finSeq}, false)
 }
 
 func (s *hybridStream) closeLocal(err error) {

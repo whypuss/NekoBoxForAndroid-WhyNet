@@ -55,12 +55,18 @@ func MakeStealthSessionID(token string, now time.Time) ([32]byte, error) {
 	return sid, nil
 }
 
-// DialStealthTLS performs a Chrome uTLS TLS 1.3 handshake over rawConn with the
-// hidden 32-byte Stealth SessionID and standard Chrome ALPN (ZERO "whynet" strings).
-func DialStealthTLS(ctx context.Context, rawConn net.Conn, sni, token string, insecure bool, pinSHA256 string) (net.Conn, error) {
+// DialWhyTLS performs a WhyTLS Chrome uTLS TLS 1.3 handshake over rawConn:
+//   - Zero-SNI by default (omits SNI extension when sni is empty/IP/localhost)
+//   - Embeds the hidden 32-byte anti-replay SessionID HMAC for the Ghost Gate
+//   - ZERO custom ALPN strings ("h2", "http/1.1" only)
+func DialWhyTLS(ctx context.Context, rawConn net.Conn, sni, token string, insecure bool, pinSHA256 string) (net.Conn, error) {
+	cleanSNI := strings.TrimSpace(sni)
+	if cleanSNI == "" || strings.EqualFold(cleanSNI, "localhost") || net.ParseIP(cleanSNI) != nil {
+		cleanSNI = ""
+	}
 	cleanPin := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(pinSHA256), ":", ""))
 	uCfg := &utls.Config{
-		ServerName: sni,
+		ServerName: cleanSNI,
 		MinVersion: utls.VersionTLS13,
 	}
 	if cleanPin != "" {
@@ -76,26 +82,53 @@ func DialStealthTLS(ctx context.Context, rawConn net.Conn, sni, token string, in
 			}
 			return nil
 		}
-	} else if insecure {
+	} else if insecure || cleanSNI == "" {
 		uCfg.InsecureSkipVerify = true
 	}
 
 	uconn := utls.UClient(rawConn, uCfg, utls.HelloChrome_Auto)
 	if err := uconn.BuildHandshakeState(); err != nil {
-		return nil, fmt.Errorf("utls build state: %w", err)
+		return nil, fmt.Errorf("whytls build state: %w", err)
 	}
 	sid, err := MakeStealthSessionID(token, time.Now())
 	if err != nil {
-		return nil, fmt.Errorf("stealth sid: %w", err)
+		return nil, fmt.Errorf("whytls sid: %w", err)
 	}
 	uconn.HandshakeState.Hello.SessionId = sid[:]
 	if err := uconn.MarshalClientHello(); err != nil {
-		return nil, fmt.Errorf("utls marshal hello: %w", err)
+		return nil, fmt.Errorf("whytls marshal hello: %w", err)
 	}
 	if err := uconn.HandshakeContext(ctx); err != nil {
 		return nil, err
 	}
 	return uconn, nil
+}
+
+type WhyTLSPadProfile struct {
+	StopFrames uint32
+	MinPad     int
+	MaxPad     int
+	SplitFirst bool
+	ChaffProb  int
+}
+
+func NewWhyTLSPadProfile(token string, sessionID [SessionIDSize]byte) WhyTLSPadProfile {
+	h := sha256.New()
+	h.Write([]byte("whytls-pad-curve:"))
+	h.Write([]byte(token))
+	h.Write([]byte(":"))
+	h.Write(sessionID[:])
+	seed := h.Sum(nil)
+
+	minPad := 48 + int(seed[1]%80)
+	maxPad := minPad + 160 + int(seed[2]%240)
+	return WhyTLSPadProfile{
+		StopFrames: uint32(6 + int(seed[0]%5)),
+		MinPad:     minPad,
+		MaxPad:     maxPad,
+		SplitFirst: (seed[3] & 1) == 1,
+		ChaffProb:  15 + int(seed[4]%26),
+	}
 }
 
 var udpBufPool = sync.Pool{
