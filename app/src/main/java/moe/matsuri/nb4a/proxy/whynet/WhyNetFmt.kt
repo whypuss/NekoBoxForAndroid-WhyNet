@@ -1,0 +1,83 @@
+package moe.matsuri.nb4a.proxy.whynet
+
+import io.nekohasekai.sagernet.ktx.blankAsNull
+import io.nekohasekai.sagernet.ktx.linkBuilder
+import io.nekohasekai.sagernet.ktx.toLink
+import io.nekohasekai.sagernet.ktx.urlSafe
+import moe.matsuri.nb4a.SingBoxOptions
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+private val VALID_MODES = setOf("hybrid", "race", "udp", "tls")
+
+fun buildSingBoxOutboundWhyNetBean(bean: WhyNetBean): SingBoxOptions.Outbound_WhyNetOptions {
+    return SingBoxOptions.Outbound_WhyNetOptions().apply {
+        type = "whynet"
+        server = bean.serverAddress
+        server_port = bean.serverPort
+        token = bean.token
+        mode = bean.mode.blankAsNull()?.lowercase()?.takeIf { it in VALID_MODES } ?: "hybrid"
+        sni = bean.sni.blankAsNull()
+        insecure = bean.allowInsecure == true
+        pin_sha256 = bean.pinSHA256.blankAsNull()
+        if ((bean.upMbps ?: 0) > 0) {
+            up_mbps = bean.upMbps
+        }
+        if ((bean.downMbps ?: 0) > 0) {
+            down_mbps = bean.downMbps
+        }
+    }
+}
+
+fun WhyNetBean.toUri(): String {
+    val builder = linkBuilder()
+        .host(serverAddress)
+        .port(serverPort)
+        .username(token)
+    if (!name.isNullOrBlank()) {
+        builder.encodedFragment(name.urlSafe())
+    }
+    val m = mode.blankAsNull()?.lowercase()?.takeIf { it in VALID_MODES } ?: "hybrid"
+    builder.addQueryParameter("mode", m)
+    if (!sni.isNullOrBlank()) {
+        builder.addQueryParameter("sni", sni)
+    }
+    if (allowInsecure == true) {
+        builder.addQueryParameter("insecure", "1")
+    }
+    if (!pinSHA256.isNullOrBlank()) {
+        builder.addQueryParameter("pinSHA256", pinSHA256)
+    }
+    if ((upMbps ?: 0) > 0) {
+        builder.addQueryParameter("up", upMbps.toString())
+    }
+    if ((downMbps ?: 0) > 0) {
+        builder.addQueryParameter("down", downMbps.toString())
+    }
+    return builder.toLink("whynet")
+}
+
+fun parseWhyNet(url: String): WhyNetBean {
+    val trimmed = url.trim()
+    val link = trimmed.replaceFirst("whynet://", "https://").toHttpUrlOrNull() ?: error(
+        "invalid whynet link $url"
+    )
+    return WhyNetBean().apply {
+        serverAddress = link.host
+        serverPort = link.port
+        name = link.fragment ?: ""
+        token = link.username.ifBlank { link.queryParameter("token") ?: "" }
+        mode = link.queryParameter("mode")?.lowercase()?.takeIf { it in VALID_MODES } ?: "hybrid"
+        sni = link.queryParameter("sni") ?: ""
+        pinSHA256 = link.queryParameter("pinSHA256")
+            ?: link.queryParameter("pin_sha256")
+            ?: ""
+        val insecureParam = link.queryParameter("insecure") ?: link.queryParameter("allowInsecure")
+        allowInsecure = if (insecureParam != null) {
+            insecureParam == "1" || insecureParam.equals("true", ignoreCase = true)
+        } else {
+            false
+        }
+        upMbps = (link.queryParameter("up") ?: link.queryParameter("up_mbps"))?.toIntOrNull() ?: 0
+        downMbps = (link.queryParameter("down") ?: link.queryParameter("down_mbps"))?.toIntOrNull() ?: 0
+    }
+}

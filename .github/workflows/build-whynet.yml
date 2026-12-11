@@ -1,0 +1,134 @@
+name: Build & Release NekoBox WhyNet APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub Release tag (e.g. v1.4.2-whynet1)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build LibCore & Signed OSS APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '^1.25'
+
+      - name: Ensure Android NDK & Build Tools
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          if [ ! -f "${ANDROID_HOME}/ndk/25.0.8775105/source.properties" ]; then
+            "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;25.0.8775105"
+          fi
+          if [ ! -d "${ANDROID_HOME}/build-tools/35.0.1" ]; then
+            "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.1" "platforms;android-35"
+          fi
+
+      - name: Compute LibCore Cache Key
+        run: |
+          find buildScript libcore/*.sh | sort | xargs cat | sha1sum > golang_status
+          git ls-files libcore | sort | xargs cat | sha1sum > libcore_status
+
+      - name: Cache LibCore AAR
+        id: libcore-cache
+        uses: actions/cache@v4
+        with:
+          path: app/libs/libcore.aar
+          key: libcore-v1-${{ hashFiles('.github/workflows/build-whynet.yml', 'golang_status', 'libcore_status') }}
+
+      - name: Fetch Go Dependencies & Test WhyNet Core
+        if: steps.libcore-cache.outputs.cache-hit != 'true'
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/25.0.8775105
+        run: |
+          bash buildScript/lib/core/get_source.sh
+          (cd libcore && go test -v ./whynet)
+
+      - name: Build LibCore AAR
+        if: steps.libcore-cache.outputs.cache-hit != 'true'
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/25.0.8775105
+        run: ./run lib core
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-oss-${{ hashFiles('**/*.gradle.kts', 'gradle/wrapper/gradle-wrapper.properties') }}
+
+      - name: Prepare Keystore & Assets
+        env:
+          WHYNET_KEYSTORE_B64: ${{ secrets.WHYNET_KEYSTORE_B64 }}
+        run: |
+          echo "sdk.dir=${ANDROID_HOME}" > local.properties
+          echo "ndk.dir=${ANDROID_HOME}/ndk/25.0.8775105" >> local.properties
+          if [ -n "${WHYNET_KEYSTORE_B64}" ]; then
+            echo "${WHYNET_KEYSTORE_B64}" | base64 -d > release.keystore
+          else
+            echo "ERROR: WHYNET_KEYSTORE_B64 secret is missing" >&2
+            exit 1
+          fi
+          ./run init action gradle
+
+      - name: Build Signed OSS Release APKs
+        env:
+          BUILD_PLUGIN: none
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          ALIAS_NAME: ${{ secrets.ALIAS_NAME }}
+          ALIAS_PASS: ${{ secrets.ALIAS_PASS }}
+        run: |
+          ./gradlew app:assembleOssRelease --stacktrace
+
+      - name: Verify APK Signatures & Checksums
+        run: |
+          mkdir -p dist
+          find app/build/outputs/apk/oss/release -name '*.apk' -exec cp {} dist/ \;
+          ls -lh dist/
+          for apk in dist/*.apk; do
+            echo "Verifying $apk ..."
+            "${ANDROID_HOME}/build-tools/35.0.1/apksigner" verify --print-certs "$apk"
+          done
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: NekoBox-WhyNet-APKs
+          path: dist/
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          gh release create "$TAG" dist/*.apk dist/SHA256SUMS.txt \
+            --title "NekoBox WhyNet ${TAG}" \
+            --notes "Based on MatsuriDayo/NekoBoxForAndroid (1.4.2) with native WhyNet (TLS 1.3 + QUIC dual-transport hybrid acceleration) protocol support in libcore.\n\n- Package ID: \`moe.nb4a.whynet\` (installs side-by-side with official NekoBox)\n- Native \`whynet://\` URI import/export, QR scan, manual profile editor, and Clash YAML import\n- Recommended APK for modern Android phones: \`*-arm64-v8a.apk\`"
