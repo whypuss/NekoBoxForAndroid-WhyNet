@@ -3,7 +3,6 @@ package whynet
 import (
 	"bufio"
 	"context"
-	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -105,7 +104,7 @@ func (l *lane) writeFrame(f *Frame) error {
 
 	l.writeMu.Lock()
 	if wd, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
-		_ = wd.SetWriteDeadline(time.Now().Add(8 * time.Second))
+		_ = wd.SetWriteDeadline(time.Now().Add(6 * time.Second))
 	}
 	err := WriteFrame(l.rwc, f)
 	if wd, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
@@ -388,42 +387,50 @@ func (c *hybridClient) dialTLS(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	tlsConf := BuildClientTLSConfig(c.sni, c.insecure, c.pinSHA256, []string{"whynet", "http/1.1"})
-	conn := tls.Client(rawConn, tlsConf)
-	if err := conn.HandshakeContext(ctx); err != nil {
+	// WhyNet v2 Stealth-Turbo: Chrome uTLS fingerprint + hidden 32-byte Stealth SessionID
+	// (passes REALITY-grade TCP Stealth Gate with ZERO custom ALPN strings).
+	conn, err := DialStealthTLS(ctx, rawConn, c.sni, c.token, c.insecure, c.pinSHA256)
+	if err != nil {
 		_ = rawConn.Close()
 		return err
 	}
 
 	bucket := CurrentAuthBucket(time.Now())
 	digest := AuthDigest(c.token, c.id, bucket)
+	hello := HelloPayload{
+		SessionID:  c.id,
+		TimeBucket: bucket,
+		AuthDigest: digest,
+		Mode:       c.mode,
+		UpMbps:     c.upMbps,
+		DownMbps:   c.downMbps,
+	}
 	req := fmt.Sprintf(
-		"POST /whynet/v1 HTTP/1.1\r\n"+
+		"POST /api/v2/sync HTTP/1.1\r\n"+
 			"Host: %s\r\n"+
-			"Upgrade: whynet\r\n"+
-			"Connection: Upgrade\r\n"+
-			"X-WhyNet-Session: %s\r\n"+
-			"X-WhyNet-Auth: %s\r\n"+
-			"X-WhyNet-Mode: %s\r\n"+
-			"X-WhyNet-Up: %d\r\n"+
-			"X-WhyNet-Down: %d\r\n\r\n",
-		c.sni, c.idHex(), hex.EncodeToString(digest[:]), c.mode, c.upMbps, c.downMbps,
+			"User-Agent: Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36\r\n"+
+			"Content-Type: application/octet-stream\r\n"+
+			"X-Session-Token: %s\r\n"+
+			"X-Request-Padding: %s\r\n\r\n",
+		c.sni,
+		hex.EncodeToString(EncodeHello(hello)),
+		RandHex(16+RandIntn(48)),
 	)
 	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
 	if _, err := io.WriteString(conn, req); err != nil {
 		_ = conn.Close()
 		return err
 	}
-	br := bufio.NewReaderSize(conn, 16*1024)
+	br := bufio.NewReaderSize(conn, 64*1024)
 	resp, err := http.ReadResponse(br, nil)
 	if err != nil {
 		_ = conn.Close()
 		return err
 	}
 	_ = conn.SetDeadline(time.Time{})
-	if resp.StatusCode != http.StatusSwitchingProtocols {
+	if resp.StatusCode != http.StatusOK {
 		_ = conn.Close()
-		return fmt.Errorf("whynet tls upgrade rejected: HTTP %d", resp.StatusCode)
+		return fmt.Errorf("whynet v2 tls stealth handshake rejected: HTTP %d", resp.StatusCode)
 	}
 	c.attachLane(newLane(laneTLS, &bufferedConn{Conn: conn, br: br}, nil, nil))
 	return nil
@@ -435,28 +442,31 @@ func (c *hybridClient) dialUDP(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	pktConn := singbufio.NewUnbindPacketConn(udpConn)
+	basePktConn := singbufio.NewUnbindPacketConn(udpConn)
+	stealthPktConn := NewStealthPacketConn(basePktConn, c.token)
 
-	tlsConf := BuildClientTLSConfig(c.sni, c.insecure, c.pinSHA256, []string{"h3", "whynet"})
+	// ZERO custom ALPN strings ("h3" only).
+	tlsConf := BuildClientTLSConfig(c.sni, c.insecure, c.pinSHA256, []string{"h3"})
 	qcfg := &quic.Config{
 		HandshakeIdleTimeout:           8 * time.Second,
-		MaxIdleTimeout:                 45 * time.Second,
-		KeepAlivePeriod:                10 * time.Second,
+		MaxIdleTimeout:                 60 * time.Second,
+		KeepAlivePeriod:                0,
+		InitialPacketSize:              1200,
 		InitialStreamReceiveWindow:     8 * 1024 * 1024,
 		MaxStreamReceiveWindow:         32 * 1024 * 1024,
 		InitialConnectionReceiveWindow: 16 * 1024 * 1024,
 		MaxConnectionReceiveWindow:     64 * 1024 * 1024,
 		EnableDatagrams:                true,
 	}
-	qconn, err := quic.Dial(ctx, pktConn, udpConn.RemoteAddr(), tlsConf, qcfg)
+	qconn, err := quic.Dial(ctx, stealthPktConn, udpConn.RemoteAddr(), tlsConf, qcfg)
 	if err != nil {
-		_ = pktConn.Close()
+		_ = basePktConn.Close()
 		return err
 	}
 	stream, err := qconn.OpenStreamSync(ctx)
 	if err != nil {
-		_ = qconn.CloseWithError(1, "open stream failed")
-		_ = pktConn.Close()
+		_ = qconn.CloseWithError(0, "")
+		_ = basePktConn.Close()
 		return err
 	}
 	bucket := CurrentAuthBucket(time.Now())
@@ -469,20 +479,26 @@ func (c *hybridClient) dialUDP(ctx context.Context) error {
 		UpMbps:     c.upMbps,
 		DownMbps:   c.downMbps,
 	}
+	helloPad := 32 + RandIntn(97)
 	_ = stream.SetDeadline(time.Now().Add(8 * time.Second))
-	if err := WriteFrame(stream, &Frame{Version: Version1, Type: TypeHello, Payload: EncodeHello(hello)}); err != nil {
-		_ = qconn.CloseWithError(2, "hello write failed")
-		_ = pktConn.Close()
+	if err := WriteFrame(stream, &Frame{
+		Version: Version2,
+		Type:    TypeHello,
+		Flags:   FlagPadded,
+		Payload: WrapPaddedPayload(EncodeHello(hello), helloPad),
+	}); err != nil {
+		_ = qconn.CloseWithError(0, "")
+		_ = basePktConn.Close()
 		return err
 	}
 	ack, err := ReadFrame(stream)
 	_ = stream.SetDeadline(time.Time{})
 	if err != nil || ack.Type != TypeHelloAck {
-		_ = qconn.CloseWithError(3, "hello rejected")
-		_ = pktConn.Close()
+		_ = qconn.CloseWithError(0, "")
+		_ = basePktConn.Close()
 		return errors.New("whynet quic auth rejected")
 	}
-	c.attachLane(newLane(laneUDP, stream, qconn, pktConn))
+	c.attachLane(newLane(laneUDP, stream, qconn, basePktConn))
 	return nil
 }
 
@@ -511,37 +527,69 @@ func (c *hybridClient) attachLane(l *lane) {
 }
 
 func (c *hybridClient) probeLoop() {
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	const laneSilentTimeout = 6 * time.Second
-	sendPing := func() {
+	sendPing := func(silentTimeout, minIdle time.Duration) {
 		c.laneMu.RLock()
 		lanes := []*lane{c.tlsLane, c.udpLane}
 		c.laneMu.RUnlock()
-		var ts [8]byte
-		binary.BigEndian.PutUint64(ts[:], uint64(time.Now().UnixNano()))
-		ping := &Frame{Version: Version1, Type: TypePing, Flags: FlagHighPrio, Payload: ts[:]}
 		for _, l := range lanes {
 			if !l.isHealthy() {
 				continue
 			}
-			// Reap half-open zombie lanes (e.g. Wi-Fi <-> 5G switch or NAT idle drop).
-			if l.idleDuration() > laneSilentTimeout {
+			idle := l.idleDuration()
+			if idle > silentTimeout {
 				_ = l.close()
 				continue
+			}
+			if minIdle > 0 && idle < minIdle {
+				continue
+			}
+			var ts [8]byte
+			binary.BigEndian.PutUint64(ts[:], uint64(time.Now().UnixNano()))
+			padLen := 24 + RandIntn(73)
+			ping := &Frame{
+				Version: Version2,
+				Type:    TypePing,
+				Flags:   FlagHighPrio | FlagPadded,
+				Payload: WrapPaddedPayload(ts[:], padLen),
 			}
 			if err := l.writeFrame(ping); err != nil {
 				_ = l.close()
 			}
 		}
 	}
-	sendPing()
+
+	initWait := time.Duration(100+RandIntn(300)) * time.Millisecond
+	t := time.NewTimer(initWait)
+	select {
+	case <-c.ctx.Done():
+		t.Stop()
+		return
+	case <-t.C:
+	}
+	sendPing(10*time.Second, 0)
+
 	for {
+		c.streamMu.RLock()
+		active := len(c.streams) > 0
+		c.streamMu.RUnlock()
+
+		var nextWait, minIdle, silentTimeout time.Duration
+		if active {
+			nextWait = time.Duration(2500+RandIntn(3000)) * time.Millisecond
+			minIdle = 2500 * time.Millisecond
+			silentTimeout = 10 * time.Second
+		} else {
+			nextWait = time.Duration(8000+RandIntn(8000)) * time.Millisecond
+			minIdle = 7 * time.Second
+			silentTimeout = 28 * time.Second
+		}
+		timer := time.NewTimer(nextWait)
 		select {
 		case <-c.ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
-			sendPing()
+		case <-timer.C:
+			sendPing(silentTimeout, minIdle)
 		}
 	}
 }
@@ -583,9 +631,7 @@ func (c *hybridClient) sendFrame(f *Frame, raceEligible bool) error {
 		return ul.writeFrame(f)
 	}
 
-	shouldRace := c.mode == ModeRace ||
-		(c.mode == ModeHybrid && (raceEligible || len(f.Payload) <= SmallPacketRaceThreshold))
-	if shouldRace {
+	if c.mode == ModeRace {
 		p, s := ul, tl
 		if tl.score() < ul.score() {
 			p, s = tl, ul
@@ -600,9 +646,7 @@ func (c *hybridClient) sendFrame(f *Frame, raceEligible bool) error {
 		return err1
 	}
 
-	// Per-stream lane affinity: keep bulk chunks of the same stream on one healthy lane
-	// (preventing silent-drop ReorderBuffer stalls) while failing over immediately to the
-	// surviving lane whenever TCP or UDP dies!
+	// Smart Primary / Warm-Standby with per-stream lane affinity and instant failover!
 	p, s := c.pickLaneForFrame(tl, ul, f.StreamID)
 	if err := p.writeFrame(f); err == nil {
 		return nil
@@ -636,11 +680,18 @@ func (c *hybridClient) pickLaneForFrame(tl, ul *lane, streamID uint32) (p, s *la
 
 func (c *hybridClient) pickWeightedLane(tl, ul *lane) (p, s *lane) {
 	tScore, uScore := tl.score(), ul.score()
+	// Automatic ISP UDP-QoS evasion: shift new streams to TCP if UDP degrades > 1.8x TCP.
+	if uScore > tScore*1.8 {
+		return tl, ul
+	}
+	if tScore > uScore*1.8 {
+		return ul, tl
+	}
 	udpWeight := int((tScore / (tScore + uScore)) * 100.0)
-	if udpWeight < 10 {
-		udpWeight = 10
-	} else if udpWeight > 90 {
-		udpWeight = 90
+	if udpWeight < 20 {
+		udpWeight = 20
+	} else if udpWeight > 80 {
+		udpWeight = 80
 	}
 	if int(c.stripeCounter.Add(1)%100) < udpWeight {
 		return ul, tl
@@ -696,7 +747,15 @@ func (c *hybridClient) readLoop(l *lane) {
 		l.touchRx()
 		switch f.Type {
 		case TypePing:
-			_ = l.writeFrame(&Frame{Version: Version1, Type: TypePong, Flags: FlagHighPrio, Payload: f.Payload})
+			padLen := 24 + RandIntn(73)
+			_ = l.writeFrame(&Frame{
+				Version: Version2,
+				Type:    TypePong,
+				Flags:   FlagHighPrio | FlagPadded,
+				Payload: WrapPaddedPayload(f.Payload, padLen),
+			})
+		case TypePad:
+			continue
 		case TypePong:
 			if len(f.Payload) == 8 {
 				sent := int64(binary.BigEndian.Uint64(f.Payload))
@@ -796,13 +855,14 @@ func (c *hybridClient) openTCP(ctx context.Context, targetAddr string) (net.Conn
 	c.streams[id] = st
 	c.streamMu.Unlock()
 
+	openPad := 32 + RandIntn(129)
 	if err := c.sendFrame(&Frame{
-		Version:  Version1,
+		Version:  Version2,
 		Type:     TypeOpenTCP,
-		Flags:    FlagHighPrio,
+		Flags:    FlagHighPrio | FlagPadded,
 		StreamID: id,
-		Payload:  enc,
-	}, true); err != nil {
+		Payload:  WrapPaddedPayload(enc, openPad),
+	}, false); err != nil {
 		c.removeStream(id)
 		return nil, fmt.Errorf("%w: %v", errSessionBroken, err)
 	}
@@ -882,16 +942,17 @@ func (c *hybridClient) close() error {
 }
 
 type hybridStream struct {
-	id        uint32
-	client    *hybridClient
-	rb        *ReorderBuffer
-	writeMu   sync.Mutex
-	nextSeq   uint32
-	writeDone bool
-	closed    atomic.Bool
-	prefLane  atomic.Int32 // 0=unset, 1=TLS, 2=UDP
-	ackOnce   sync.Once
-	ackCh     chan error
+	id         uint32
+	client     *hybridClient
+	rb         *ReorderBuffer
+	writeMu    sync.Mutex
+	nextSeq    uint32
+	framesSent uint32
+	writeDone  bool
+	closed     atomic.Bool
+	prefLane   atomic.Int32 // 0=unset, 1=TLS, 2=UDP
+	ackOnce    sync.Once
+	ackCh      chan error
 }
 
 func (s *hybridStream) deliverAck(err error) {
@@ -919,12 +980,30 @@ func (s *hybridStream) Write(p []byte) (int, error) {
 		copy(chunk, p[:n])
 		seq := s.nextSeq
 		s.nextSeq++
+		fIdx := s.framesSent
+		s.framesSent++
+
+		flags := byte(0)
+		payload := chunk
+		// Anti-TLS-in-TLS Smart Padding: first 8 frames only; zero bulk overhead on frames 9+!
+		if fIdx < 8 && n >= 160 && n <= 2048 {
+			var padLen int
+			if n <= 900 {
+				padLen = 64 + RandIntn(257)
+			} else {
+				padLen = 32 + RandIntn(113)
+			}
+			payload = WrapPaddedPayload(chunk, padLen)
+			flags |= FlagPadded
+		}
+
 		if err := s.client.sendFrame(&Frame{
-			Version:  Version1,
+			Version:  Version2,
 			Type:     TypeData,
+			Flags:    flags,
 			StreamID: s.id,
 			Seq:      seq,
-			Payload:  chunk,
+			Payload:  payload,
 		}, false); err != nil {
 			return written, err
 		}

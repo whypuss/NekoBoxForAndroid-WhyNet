@@ -4,20 +4,23 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/option"
 )
 
 func TestFrameAndReorder(t *testing.T) {
+	rawPayload := []byte("hello-whynet-nb4a-v2-stealth")
 	f := &Frame{
-		Version:  Version1,
+		Version:  Version2,
 		Type:     TypeData,
-		Flags:    FlagDup,
+		Flags:    FlagDup | FlagPadded,
 		StreamID: 7,
 		Seq:      42,
-		Payload:  []byte("hello-whynet-nb4a"),
+		Payload:  WrapPaddedPayload(rawPayload, 96),
 	}
 	var buf bytes.Buffer
 	if err := WriteFrame(&buf, f); err != nil {
@@ -27,8 +30,8 @@ func TestFrameAndReorder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFrame: %v", err)
 	}
-	if got.StreamID != f.StreamID || got.Seq != f.Seq || !bytes.Equal(got.Payload, f.Payload) {
-		t.Fatalf("frame mismatch: got=%+v want=%+v", got, f)
+	if got.StreamID != f.StreamID || got.Seq != f.Seq || !bytes.Equal(got.Payload, rawPayload) {
+		t.Fatalf("frame mismatch: got=%+v want=%q", got, rawPayload)
 	}
 
 	rb := NewReorderBuffer()
@@ -49,6 +52,49 @@ func TestFrameAndReorder(t *testing.T) {
 	}
 	if string(all) != "hello world" {
 		t.Fatalf("unexpected reordered output: %q", string(all))
+	}
+}
+
+func TestStealthPacketConnRoundTripAndSilentDrop(t *testing.T) {
+	srvRaw, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvRaw.Close()
+	cliRaw, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliRaw.Close()
+
+	srvPC := NewStealthPacketConn(srvRaw, "nb4a-secret")
+	cliPC := NewStealthPacketConn(cliRaw, "nb4a-secret")
+
+	// Send both Long Header (Initial) and Short Header (1-RTT) QUIC-like packets.
+	for _, firstByte := range []byte{0xc3, 0x41} {
+		msg := make([]byte, 1200)
+		msg[0] = firstByte
+		copy(msg[1:], []byte("WHYNET_V2_UDP_STEALTH_PAYLOAD"))
+		if _, err := cliPC.WriteTo(msg, srvRaw.LocalAddr()); err != nil {
+			t.Fatalf("WriteTo(0x%02x): %v", firstByte, err)
+		}
+		_ = srvPC.SetReadDeadline(time.Now().Add(2 * time.Second))
+		got := make([]byte, 2048)
+		n, _, err := srvPC.ReadFrom(got)
+		if err != nil {
+			t.Fatalf("ReadFrom(0x%02x): %v", firstByte, err)
+		}
+		if !bytes.Equal(got[:n], msg) {
+			t.Fatalf("round-trip mismatch for 0x%02x: got len=%d want len=%d", firstByte, n, len(msg))
+		}
+	}
+
+	// Send garbage unauthenticated packet -> must be silently dropped until deadline!
+	_, _ = cliRaw.WriteTo([]byte("unauthenticated-gfw-probe-packet-1234567890"), srvRaw.LocalAddr())
+	_ = srvPC.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	got := make([]byte, 2048)
+	if n, _, err := srvPC.ReadFrom(got); err == nil {
+		t.Fatalf("expected silent drop on unauthenticated UDP probe, got %d bytes", n)
 	}
 }
 

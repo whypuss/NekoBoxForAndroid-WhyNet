@@ -19,6 +19,7 @@ import (
 
 const (
 	Version1 byte = 0x01
+	Version2 byte = 0x02
 
 	HeaderSize       = 15
 	MaxPayloadSize   = 256 * 1024
@@ -38,12 +39,14 @@ const (
 	TypePing     byte = 0x08
 	TypePong     byte = 0x09
 	TypeUDPData  byte = 0x0A
+	TypePad      byte = 0x0B
 )
 
 const (
 	FlagDup      byte = 0x01
 	FlagHighPrio byte = 0x02
 	FlagEOF      byte = 0x04
+	FlagPadded   byte = 0x08
 )
 
 const (
@@ -102,7 +105,7 @@ func WriteFrame(w io.Writer, f *Frame) error {
 	}
 	ver := f.Version
 	if ver == 0 {
-		ver = Version1
+		ver = Version2
 	}
 	buf := make([]byte, HeaderSize+len(f.Payload))
 	buf[0] = ver
@@ -121,7 +124,7 @@ func ReadFrame(r io.Reader) (*Frame, error) {
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return nil, err
 	}
-	if hdr[0] != Version1 {
+	if hdr[0] != Version1 && hdr[0] != Version2 {
 		return nil, fmt.Errorf("unsupported whynet version 0x%02x", hdr[0])
 	}
 	length := binary.BigEndian.Uint32(hdr[11:15])
@@ -135,10 +138,19 @@ func ReadFrame(r io.Reader) (*Frame, error) {
 			return nil, err
 		}
 	}
+	flags := hdr[2]
+	if flags&FlagPadded != 0 {
+		unwrapped, err := UnwrapPaddedPayload(payload)
+		if err != nil {
+			return nil, err
+		}
+		payload = unwrapped
+		flags &^= FlagPadded
+	}
 	return &Frame{
 		Version:  hdr[0],
 		Type:     hdr[1],
-		Flags:    hdr[2],
+		Flags:    flags,
 		StreamID: binary.BigEndian.Uint32(hdr[3:7]),
 		Seq:      binary.BigEndian.Uint32(hdr[7:11]),
 		Payload:  payload,
