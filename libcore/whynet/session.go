@@ -15,14 +15,19 @@ import (
 	"time"
 
 	"github.com/sagernet/quic-go"
+	"github.com/sagernet/quic-go/congestion"
+	bbr2 "github.com/sagernet/sing-quic/congestion_meta2"
+	hycong "github.com/sagernet/sing-quic/hysteria/congestion"
 	singbufio "github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
 
 const (
-	MaxTLSPoolSize         = 4
-	StreamChunkSize        = 32 * 1024
+	// MaxTLSPoolSize caps the warm WhyTLS 1-to-1 connection pool (eliminates cross-stream HoL).
+	MaxTLSPoolSize = 8
+	// StreamChunkSize aligns exactly to one 16,384-byte TLS 1.3 plaintext record (15 + 16369 = 16384B).
+	StreamChunkSize        = 16384 - HeaderSize
 	MaxQUICDatagramPayload = 1150
 )
 
@@ -36,20 +41,25 @@ const (
 type lane struct {
 	kind     laneKind
 	rwc      io.ReadWriteCloser
+	bw       *bufio.Writer
 	quicConn quic.Connection
 	pktConn  net.PacketConn
 	writeMu  sync.Mutex
 
-	healthy    atomic.Bool
-	closed     atomic.Bool
-	rttNs      atomic.Int64
-	jitterNs   atomic.Int64
-	inFlight   atomic.Int64
-	lastRxNano atomic.Int64
+	healthy       atomic.Bool
+	closed        atomic.Bool
+	activeStreams atomic.Int32
+	rttNs         atomic.Int64
+	jitterNs      atomic.Int64
+	inFlight      atomic.Int64
+	lastRxNano    atomic.Int64
 }
 
 func newLane(kind laneKind, rwc io.ReadWriteCloser, qconn quic.Connection, pconn net.PacketConn) *lane {
 	l := &lane{kind: kind, rwc: rwc, quicConn: qconn, pktConn: pconn}
+	if kind == laneTLS {
+		l.bw = bufio.NewWriterSize(rwc, 128*1024)
+	}
 	l.healthy.Store(true)
 	l.lastRxNano.Store(time.Now().UnixNano())
 	if kind == laneUDP {
@@ -106,7 +116,15 @@ func (l *lane) writeFrame(f *Frame) error {
 	if wd, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
 		_ = wd.SetWriteDeadline(time.Now().Add(6 * time.Second))
 	}
-	err := WriteFrame(l.rwc, f)
+	var err error
+	if l.bw != nil {
+		err = WriteFrame(l.bw, f)
+		if err == nil {
+			err = l.bw.Flush()
+		}
+	} else {
+		err = WriteFrame(l.rwc, f)
+	}
 	if wd, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
 		_ = wd.SetWriteDeadline(time.Time{})
 	}
@@ -187,6 +205,8 @@ type hybridClient struct {
 	streamMu     sync.RWMutex
 	streams      map[uint32]*hybridStream
 	nextStreamID atomic.Uint32
+	activeNative atomic.Int32
+	hybridRR     atomic.Uint64
 
 	udpMu       sync.RWMutex
 	udpAssocs   map[uint32]*udpPacketConn
@@ -267,13 +287,18 @@ func (c *hybridClient) pickBestTLSLaneLocked() *lane {
 	if len(healthy) == 1 {
 		return healthy[0]
 	}
+	// Prefer idle WhyTLS lanes (activeStreams == 0) for true 1-to-1 stream isolation!
 	start := int(c.tlsRR.Add(1) % uint64(len(healthy)))
 	best := healthy[start]
+	bestLoad := best.activeStreams.Load()
 	bestScore := best.score()
 	for i := 1; i < len(healthy); i++ {
 		cand := healthy[(start+i)%len(healthy)]
-		if sc := cand.score(); sc < bestScore {
+		load := cand.activeStreams.Load()
+		sc := cand.score()
+		if load < bestLoad || (load == bestLoad && sc < bestScore) {
 			best = cand
+			bestLoad = load
 			bestScore = sc
 		}
 	}
@@ -405,8 +430,9 @@ func (c *hybridClient) maybeScaleWhyTLSPool() {
 	udpHealthy := c.udpLane.isHealthy()
 	c.laneMu.RUnlock()
 
-	needScale := (c.mode == ModeTLS || !udpHealthy) && active >= tlsCount*2
-	if !needScale && active >= tlsCount*4 {
+	// 1-to-1 stream isolation when using WhyTLS (tls mode or UDP unavailable); scale on demand in hybrid.
+	needScale := (c.mode == ModeTLS || !udpHealthy) && active >= tlsCount
+	if !needScale && active >= tlsCount*2 {
 		needScale = true
 	}
 	if !needScale || !c.scalingTLS.CompareAndSwap(false, true) {
@@ -496,9 +522,26 @@ func (c *hybridClient) dialTLS(ctx context.Context) error {
 	}
 	_ = conn.SetWriteDeadline(time.Time{})
 
-	br := bufio.NewReaderSize(conn, 64*1024)
+	br := bufio.NewReaderSize(conn, 128*1024)
 	c.attachLane(newLane(laneTLS, &bufferedConn{Conn: conn, br: br}, nil, nil))
 	return nil
+}
+
+func applyWhyUDPCongestion(qconn quic.Connection, mbps uint32) {
+	if qconn == nil {
+		return
+	}
+	const initMSS = congestion.ByteCount(1280)
+	if mbps > 0 {
+		bps := uint64(mbps) * 125_000
+		if bps < 65536 {
+			bps = 65536
+		}
+		qconn.SetCongestionControl(hycong.NewBrutalSender(bps, false, nil))
+		return
+	}
+	// BBRv2 (cwnd=32 packets cold-start avoids mobile ISP token-bucket burst drops).
+	qconn.SetCongestionControl(bbr2.NewBbrSender(bbr2.DefaultClock{TimeFunc: time.Now}, initMSS, 32))
 }
 
 func (c *hybridClient) dialUDP(ctx context.Context) error {
@@ -519,7 +562,9 @@ func (c *hybridClient) dialUDP(ctx context.Context) error {
 		HandshakeIdleTimeout:           8 * time.Second,
 		MaxIdleTimeout:                 60 * time.Second,
 		KeepAlivePeriod:                0,
-		InitialPacketSize:              1200,
+		InitialPacketSize:              1280,
+		DisablePathMTUDiscovery:        true,
+		MaxIncomingStreams:             4096,
 		InitialStreamReceiveWindow:     8 * 1024 * 1024,
 		MaxStreamReceiveWindow:         32 * 1024 * 1024,
 		InitialConnectionReceiveWindow: 16 * 1024 * 1024,
@@ -531,6 +576,7 @@ func (c *hybridClient) dialUDP(ctx context.Context) error {
 		_ = basePktConn.Close()
 		return err
 	}
+	applyWhyUDPCongestion(qconn, c.upMbps)
 	stream, err := qconn.OpenStreamSync(ctx)
 	if err != nil {
 		_ = qconn.CloseWithError(0, "")
@@ -661,7 +707,7 @@ func (c *hybridClient) probeLoop() {
 
 	for {
 		c.streamMu.RLock()
-		active := len(c.streams) > 0
+		active := len(c.streams) + int(c.activeNative.Load()) > 0
 		c.streamMu.RUnlock()
 
 		var nextWait, minIdle, silentTimeout time.Duration
@@ -788,7 +834,7 @@ func (c *hybridClient) pickStreamOrPoolLane(tl, ul *lane, streamID uint32) *lane
 				chosen = ul
 			}
 			if chosen != nil {
-				st.lanePtr.Store(chosen)
+				st.bindLane(chosen)
 			}
 			return chosen
 		}
@@ -812,7 +858,7 @@ func (c *hybridClient) pickHybridLanes(tl, ul *lane, streamID uint32) (p, s *lan
 				return bound, ul
 			}
 			p, s = c.pickWeightedLane(tl, ul)
-			st.lanePtr.Store(p)
+			st.bindLane(p)
 			return p, s
 		}
 	}
@@ -986,6 +1032,145 @@ type remoteOpenError struct {
 func (e *remoteOpenError) Error() string { return e.msg }
 
 func (c *hybridClient) openTCP(ctx context.Context, targetAddr string) (net.Conn, error) {
+	if c.mode != ModeRace {
+		c.laneMu.RLock()
+		tl := c.pickBestTLSLaneLocked()
+		ul := c.udpLane
+		c.laneMu.RUnlock()
+
+		tlsOK := tl.isHealthy()
+		udpOK := ul.isHealthy() && ul.quicConn != nil
+
+		if !tlsOK && !udpOK {
+			return nil, errSessionBroken
+		}
+
+		if c.mode == ModeUDP || (c.mode == ModeHybrid && udpOK && !tlsOK) {
+			conn, err := c.openNativeQUICStream(ctx, ul, targetAddr)
+			if err == nil {
+				return conn, nil
+			}
+			var remErr *remoteOpenError
+			if errors.As(err, &remErr) || ctx.Err() != nil || !tlsOK {
+				return nil, err
+			}
+			// Instant failover to WhyTLS!
+			return c.openFramedTCP(ctx, targetAddr)
+		}
+
+		if c.mode == ModeHybrid && udpOK && tlsOK {
+			c.streamMu.RLock()
+			activeTotal := len(c.streams) + int(c.activeNative.Load())
+			c.streamMu.RUnlock()
+
+			useNativeUDP := true
+			brutalEnabled := c.upMbps > 0 || c.downMbps > 0
+			if ul.score() > tl.score()*1.8 {
+				// RTT-inflation melt-breaker (peak-hour ISP UDP QoS): route cleanly to WhyTLS 1-to-1 pool!
+				useNativeUDP = false
+			} else if !brutalEnabled && activeTotal >= 2 && c.hybridRR.Add(1)%10 >= 7 {
+				// Multi-stream Hybrid 2.0 aggregation (disabled when Brutal is active so Brutal UDP
+				// does not starve concurrent WhyTLS TCP flows on the same physical bottleneck).
+				useNativeUDP = false
+			}
+
+			if useNativeUDP {
+				conn, err := c.openNativeQUICStream(ctx, ul, targetAddr)
+				if err == nil {
+					return conn, nil
+				}
+				var remErr *remoteOpenError
+				if errors.As(err, &remErr) || ctx.Err() != nil {
+					return nil, err
+				}
+				return c.openFramedTCP(ctx, targetAddr)
+			}
+			conn, err := c.openFramedTCP(ctx, targetAddr)
+			if err == nil {
+				return conn, nil
+			}
+			var remErr *remoteOpenError
+			if errors.As(err, &remErr) || ctx.Err() != nil {
+				return nil, err
+			}
+			return c.openNativeQUICStream(ctx, ul, targetAddr)
+		}
+	}
+	return c.openFramedTCP(ctx, targetAddr)
+}
+
+func (c *hybridClient) openNativeQUICStream(ctx context.Context, ul *lane, targetAddr string) (net.Conn, error) {
+	if ul == nil || ul.quicConn == nil || !ul.isHealthy() {
+		return nil, errSessionBroken
+	}
+	qst, err := ul.quicConn.OpenStreamSync(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errSessionBroken, err)
+	}
+	padLen := 32 + RandIntn(65)
+	_ = qst.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := WriteNativeOpenTCP(qst, targetAddr, padLen); err != nil {
+		qst.CancelRead(0)
+		qst.CancelWrite(0)
+		return nil, fmt.Errorf("%w: %v", errSessionBroken, err)
+	}
+	if err := ReadNativeOpenAck(qst); err != nil {
+		qst.CancelRead(0)
+		qst.CancelWrite(0)
+		var remErr *remoteOpenError
+		if errors.As(err, &remErr) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %v", errSessionBroken, err)
+	}
+	_ = qst.SetDeadline(time.Time{})
+
+	c.activeNative.Add(1)
+	return &nativeQUICConn{
+		stream: qst,
+		lane:   ul,
+		client: c,
+	}, nil
+}
+
+type nativeQUICConn struct {
+	stream quic.Stream
+	lane   *lane
+	client *hybridClient
+	closed atomic.Bool
+}
+
+func (n *nativeQUICConn) Read(p []byte) (int, error) {
+	nr, err := n.stream.Read(p)
+	if nr > 0 {
+		n.lane.touchRx()
+	}
+	return nr, err
+}
+
+func (n *nativeQUICConn) Write(p []byte) (int, error) {
+	return n.stream.Write(p)
+}
+
+func (n *nativeQUICConn) CloseWrite() error {
+	return n.stream.Close()
+}
+
+func (n *nativeQUICConn) Close() error {
+	if n.closed.CompareAndSwap(false, true) {
+		n.client.activeNative.Add(-1)
+	}
+	n.stream.CancelRead(0)
+	return n.stream.Close()
+}
+
+func (n *nativeQUICConn) LocalAddr() net.Addr                { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+func (n *nativeQUICConn) RemoteAddr() net.Addr               { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+func (n *nativeQUICConn) SetDeadline(t time.Time) error      { return n.stream.SetDeadline(t) }
+func (n *nativeQUICConn) SetReadDeadline(t time.Time) error  { return n.stream.SetReadDeadline(t) }
+func (n *nativeQUICConn) SetWriteDeadline(t time.Time) error { return n.stream.SetWriteDeadline(t) }
+
+func (c *hybridClient) openFramedTCP(ctx context.Context, targetAddr string) (net.Conn, error) {
 	c.maybeScaleWhyTLSPool()
 
 	enc, err := EncodeAddr(targetAddr)
@@ -1117,6 +1302,18 @@ type hybridStream struct {
 	ackCh      chan error
 }
 
+func (s *hybridStream) bindLane(l *lane) {
+	old := s.lanePtr.Swap(l)
+	if old != l {
+		if old != nil {
+			old.activeStreams.Add(-1)
+		}
+		if l != nil {
+			l.activeStreams.Add(1)
+		}
+	}
+}
+
 func (s *hybridStream) deliverAck(err error) {
 	s.ackOnce.Do(func() { s.ackCh <- err })
 }
@@ -1157,14 +1354,15 @@ func (s *hybridStream) Write(p []byte) (int, error) {
 		flags := byte(0)
 		payload := chunk
 		// Per-session dynamic Anti-TLS-in-TLS Padding (first StopFrames only; ZERO bulk overhead after!).
-		if fIdx < prof.StopFrames && n >= 80 && n <= 2048 {
+		// Covers both ClientHello (~517B) AND ServerHello+Certificate chains (up to ~6KB).
+		if fIdx < prof.StopFrames && n >= 80 && n <= 6144 {
 			span := prof.MaxPad - prof.MinPad
 			if span < 32 {
 				span = 32
 			}
 			padLen := prof.MinPad + RandIntn(span)
-			if n > 900 && padLen > 160 {
-				padLen = 48 + RandIntn(113)
+			if n > 900 && padLen > 256 {
+				padLen = 64 + RandIntn(193)
 			}
 			payload = WrapPaddedPayload(chunk, padLen)
 			flags |= FlagPadded
@@ -1199,14 +1397,18 @@ func (s *hybridStream) CloseWrite() error {
 }
 
 func (s *hybridStream) closeLocal(err error) {
-	s.closed.Store(true)
+	if s.closed.CompareAndSwap(false, true) {
+		s.bindLane(nil)
+	}
 	s.rb.CloseWithError(err)
 	s.deliverAck(err)
 }
 
 func (s *hybridStream) Close() error {
 	_ = s.CloseWrite()
-	s.closed.Store(true)
+	if s.closed.CompareAndSwap(false, true) {
+		s.bindLane(nil)
+	}
 	s.rb.CloseWithError(io.EOF)
 	s.client.removeStream(s.id)
 	return nil

@@ -99,6 +99,13 @@ type Frame struct {
 	Payload  []byte
 }
 
+var frameWritePool = sync.Pool{
+	New: func() any {
+		b := make([]byte, HeaderSize+64*1024+512)
+		return &b
+	},
+}
+
 func WriteFrame(w io.Writer, f *Frame) error {
 	if len(f.Payload) > MaxPayloadSize {
 		return fmt.Errorf("frame payload %d exceeds max %d", len(f.Payload), MaxPayloadSize)
@@ -107,7 +114,15 @@ func WriteFrame(w io.Writer, f *Frame) error {
 	if ver == 0 {
 		ver = Version2
 	}
-	buf := make([]byte, HeaderSize+len(f.Payload))
+	total := HeaderSize + len(f.Payload)
+	var buf []byte
+	var poolPtr *[]byte
+	if total <= HeaderSize+64*1024+512 {
+		poolPtr = frameWritePool.Get().(*[]byte)
+		buf = (*poolPtr)[:total]
+	} else {
+		buf = make([]byte, total)
+	}
 	buf[0] = ver
 	buf[1] = f.Type
 	buf[2] = f.Flags
@@ -116,7 +131,62 @@ func WriteFrame(w io.Writer, f *Frame) error {
 	binary.BigEndian.PutUint32(buf[11:15], uint32(len(f.Payload)))
 	copy(buf[HeaderSize:], f.Payload)
 	_, err := w.Write(buf)
+	if poolPtr != nil {
+		frameWritePool.Put(poolPtr)
+	}
 	return err
+}
+
+func WriteNativeOpenTCP(w io.Writer, targetAddr string, padLen int) error {
+	enc, err := EncodeAddr(targetAddr)
+	if err != nil {
+		return err
+	}
+	if padLen < 0 {
+		padLen = 0
+	}
+	if padLen > 512 {
+		padLen = 512
+	}
+	buf := make([]byte, 6+len(enc)+padLen)
+	buf[0] = Version2
+	buf[1] = TypeOpenTCP
+	binary.BigEndian.PutUint16(buf[2:4], uint16(len(enc)))
+	copy(buf[4:4+len(enc)], enc)
+	binary.BigEndian.PutUint16(buf[4+len(enc):6+len(enc)], uint16(padLen))
+	if padLen > 0 {
+		_, _ = rand.Read(buf[6+len(enc):])
+	}
+	_, err = w.Write(buf)
+	return err
+}
+
+func ReadNativeOpenAck(r io.Reader) error {
+	var hdr [3]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return err
+	}
+	n := int(binary.BigEndian.Uint16(hdr[1:3]))
+	if hdr[0] != 0 {
+		if n > 512 {
+			return &remoteOpenError{msg: "open failed"}
+		}
+		msg := make([]byte, n)
+		if n > 0 {
+			_, _ = io.ReadFull(r, msg)
+		}
+		return &remoteOpenError{msg: string(msg)}
+	}
+	if n > 512 {
+		return fmt.Errorf("invalid native ack pad length: %d", n)
+	}
+	if n > 0 {
+		var discard [512]byte
+		if _, err := io.ReadFull(r, discard[:n]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func ReadFrame(r io.Reader) (*Frame, error) {
@@ -351,17 +421,17 @@ func (rb *ReorderBuffer) Push(seq uint32, data []byte) error {
 	if seq-rb.nextSeq >= MaxReorderWindow {
 		return ErrReorderOverflow
 	}
-	cp := make([]byte, len(data))
-	copy(cp, data)
 	if seq == rb.nextSeq {
-		if len(cp) > 0 {
-			rb.ready = append(rb.ready, cp)
+		if len(data) > 0 {
+			rb.ready = append(rb.ready, data)
 		}
 		rb.nextSeq++
 		rb.drainLocked()
 		rb.cond.Broadcast()
 		return nil
 	}
+	cp := make([]byte, len(data))
+	copy(cp, data)
 	rb.pending[seq] = cp
 	return nil
 }
