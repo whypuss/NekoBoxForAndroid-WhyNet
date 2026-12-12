@@ -46,14 +46,17 @@ type lane struct {
 	pktConn  net.PacketConn
 	writeMu  sync.Mutex
 
-	healthy       atomic.Bool
-	closed        atomic.Bool
-	activeStreams atomic.Int32
-	rttNs         atomic.Int64
-	jitterNs      atomic.Int64
-	inFlight      atomic.Int64
-	lastRxNano    atomic.Int64
-	lastDataNano  atomic.Int64
+	healthy        atomic.Bool
+	closed         atomic.Bool
+	activeStreams  atomic.Int32
+	rttNs          atomic.Int64
+	minRttNs       atomic.Int64
+	rttSamples     atomic.Uint32
+	inflatedStreak atomic.Int32
+	jitterNs       atomic.Int64
+	inFlight       atomic.Int64
+	lastRxNano     atomic.Int64
+	lastDataNano   atomic.Int64
 }
 
 func newLane(kind laneKind, rwc io.ReadWriteCloser, qconn quic.Connection, pconn net.PacketConn) *lane {
@@ -159,11 +162,15 @@ func (l *lane) recordRTT(sample time.Duration) {
 	if sample <= 0 {
 		sample = 100 * time.Microsecond
 	}
-	prev := time.Duration(l.rttNs.Load())
-	if prev <= 0 {
+	n := l.rttSamples.Add(1)
+	if n == 1 {
+		// Seed directly from first real PONG sample (no fake 20ms/25ms placeholder skew!).
 		l.rttNs.Store(int64(sample))
+		l.minRttNs.Store(int64(sample))
+		l.jitterNs.Store(0)
 		return
 	}
+	prev := time.Duration(l.rttNs.Load())
 	next := (prev*3 + sample) / 4
 	diff := sample - prev
 	if diff < 0 {
@@ -172,6 +179,56 @@ func (l *lane) recordRTT(sample time.Duration) {
 	prevJ := time.Duration(l.jitterNs.Load())
 	l.rttNs.Store(int64(next))
 	l.jitterNs.Store(int64((prevJ*3 + diff) / 4))
+	for {
+		curMin := l.minRttNs.Load()
+		if curMin > 0 && int64(sample) >= curMin {
+			break
+		}
+		if l.minRttNs.CompareAndSwap(curMin, int64(sample)) {
+			break
+		}
+	}
+}
+
+// updateMeltState evaluates sustained severe RTT inflation against this lane's own
+// minRTT baseline AND a healthy peer lane so normal full-speed download bufferbloat
+// never false-triggers fallback to WhyTLS.
+func (l *lane) updateMeltState(peer *lane) {
+	if l == nil || peer == nil || !peer.isHealthy() {
+		if l != nil {
+			l.inflatedStreak.Store(0)
+		}
+		return
+	}
+	if l.rttSamples.Load() < 2 || peer.rttSamples.Load() < 2 {
+		l.inflatedStreak.Store(0)
+		return
+	}
+	curRTT := time.Duration(l.rttNs.Load())
+	minRTT := time.Duration(l.minRttNs.Load())
+	peerRTT := time.Duration(peer.rttNs.Load())
+	if minRTT <= 0 {
+		minRTT = curRTT
+	}
+	selfSevere := curRTT > minRTT*3 && curRTT-minRTT > 250*time.Millisecond
+	peerSevere := peerRTT > 0 && curRTT*2 > peerRTT*5 && curRTT-peerRTT > 180*time.Millisecond
+	if selfSevere && peerSevere {
+		if l.inflatedStreak.Load() < 5 {
+			l.inflatedStreak.Add(1)
+		}
+	} else {
+		l.inflatedStreak.Store(0)
+	}
+}
+
+func (l *lane) isMelted(peer *lane) bool {
+	if l == nil || peer == nil || !peer.isHealthy() {
+		return false
+	}
+	if l.rttSamples.Load() < 2 || peer.rttSamples.Load() < 2 {
+		return false
+	}
+	return l.inflatedStreak.Load() >= 2
 }
 
 func (l *lane) score() float64 {
@@ -350,18 +407,37 @@ func (c *hybridClient) connect(ctx context.Context) error {
 	expected := 0
 	if wantTLS {
 		expected++
-		go func() { ch <- res{laneTLS, c.dialTLS(ctx)} }()
+		go func() {
+			// Derive from c.ctx (not ephemeral caller ctx) so early return never kills the standby dial!
+			dctx, cancel := context.WithTimeout(c.ctx, 8*time.Second)
+			defer cancel()
+			ch <- res{laneTLS, c.dialTLS(dctx)}
+		}()
 	}
 	if wantUDP {
 		expected++
-		go func() { ch <- res{laneUDP, c.dialUDP(ctx)} }()
+		go func() {
+			dctx, cancel := context.WithTimeout(c.ctx, 8*time.Second)
+			defer cancel()
+			ch <- res{laneUDP, c.dialUDP(dctx)}
+		}()
 	}
 
 	var tlsErr, udpErr error
 	received := 0
 
-	// Instant bidirectional WhyTLS (TCP) <-> WhyUDP (QUIC) failover:
-	// Return IMMEDIATELY as soon as EITHER succeeds!
+	// Happy Eyeballs with 150ms WhyUDP preference:
+	// - If WhyUDP finishes first, return IMMEDIATELY (WhyTLS finishes silently in background).
+	// - If WhyTLS finishes first in hybrid/udp mode, wait up to 150ms for WhyUDP so initial
+	//   speed-test flows land directly on WhyUDP instead of single-lane WhyTLS.
+	var udpGrace <-chan time.Time
+	var udpGraceTimer *time.Timer
+	defer func() {
+		if udpGraceTimer != nil {
+			udpGraceTimer.Stop()
+		}
+	}()
+
 	for received < expected {
 		select {
 		case r := <-ch:
@@ -372,8 +448,16 @@ func (c *hybridClient) connect(ctx context.Context) error {
 				udpErr = r.err
 			}
 			if r.err == nil {
-				goto connected
+				if r.k == laneUDP || !wantUDP || received >= expected {
+					goto connected
+				}
+				if udpGraceTimer == nil {
+					udpGraceTimer = time.NewTimer(150 * time.Millisecond)
+					udpGrace = udpGraceTimer.C
+				}
 			}
+		case <-udpGrace:
+			goto connected
 		case <-ctx.Done():
 			goto connected
 		}
@@ -969,6 +1053,12 @@ func (c *hybridClient) readLoop(l *lane) {
 			if len(f.Payload) == 8 {
 				sent := int64(binary.BigEndian.Uint64(f.Payload))
 				l.recordRTT(time.Duration(time.Now().UnixNano() - sent))
+				if l.kind == laneUDP {
+					c.laneMu.RLock()
+					tl := c.pickBestTLSLaneLocked()
+					c.laneMu.RUnlock()
+					l.updateMeltState(tl)
+				}
 			}
 		case TypeOpenAck:
 			c.streamMu.RLock()
@@ -1077,8 +1167,9 @@ func (c *hybridClient) openTCP(ctx context.Context, targetAddr string) (net.Conn
 		if c.mode == ModeHybrid && udpOK && tlsOK {
 			// Single-Primary Hybrid + Instant Failover (low dual-plane correlation):
 			// Route 100% of normal flows over WhyUDP while WhyTLS stays on 1 silent warm standby.
-			// Switch cleanly to WhyTLS 1-to-1 pool on RTT-inflation melt-breaker or stream open error.
-			useNativeUDP := ul.score() <= tl.score()*1.8
+			// Only melt over to WhyTLS after sustained severe WhyUDP RTT inflation (2+ probes >3x minRTT
+			// and >2.5x WhyTLS RTT) so normal full-speed download bufferbloat NEVER false-triggers!
+			useNativeUDP := !ul.isMelted(tl)
 
 			if useNativeUDP {
 				conn, err := c.openNativeQUICStream(ctx, ul, targetAddr)
