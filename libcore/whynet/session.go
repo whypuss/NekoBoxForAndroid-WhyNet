@@ -650,6 +650,10 @@ func (c *hybridClient) dialUDP(ctx context.Context) error {
 	}
 	basePktConn := singbufio.NewUnbindPacketConn(udpConn)
 	stealthPktConn := NewStealthPacketConn(basePktConn, c.token)
+	// Expand Android kernel UDP SO_RCVBUF/SO_SNDBUF via common.Cast unwrap so high-BDP
+	// download bursts do not overflow Android's tiny default 208KB UDP socket buffer!
+	_ = stealthPktConn.SetReadBuffer(7 * 1024 * 1024)
+	_ = stealthPktConn.SetWriteBuffer(7 * 1024 * 1024)
 
 	// WhyUDP: ZERO custom ALPN strings ("h3" only).
 	quicSNI := c.sni

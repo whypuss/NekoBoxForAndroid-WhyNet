@@ -19,6 +19,7 @@ import (
 	"time"
 
 	utls "github.com/metacubex/utls"
+	"github.com/sagernet/sing/common"
 )
 
 const (
@@ -133,7 +134,7 @@ func NewWhyTLSPadProfile(token string, sessionID [SessionIDSize]byte) WhyTLSPadP
 
 var udpBufPool = sync.Pool{
 	New: func() any {
-		b := make([]byte, 65536)
+		b := make([]byte, 4096)
 		return &b
 	},
 }
@@ -159,14 +160,14 @@ func NewStealthPacketConn(base net.PacketConn, token string) *StealthPacketConn 
 }
 
 func (s *StealthPacketConn) SetReadBuffer(bytes int) error {
-	if c, ok := s.PacketConn.(interface{ SetReadBuffer(int) error }); ok {
+	if c, ok := common.Cast[interface{ SetReadBuffer(int) error }](s.PacketConn); ok {
 		return c.SetReadBuffer(bytes)
 	}
 	return nil
 }
 
 func (s *StealthPacketConn) SetWriteBuffer(bytes int) error {
-	if c, ok := s.PacketConn.(interface{ SetWriteBuffer(int) error }); ok {
+	if c, ok := common.Cast[interface{ SetWriteBuffer(int) error }](s.PacketConn); ok {
 		return c.SetWriteBuffer(bytes)
 	}
 	return nil
@@ -234,8 +235,14 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 
 	totalLen := StealthUDPHeaderSize + len(p) + padLen
-	bufPtr := udpBufPool.Get().(*[]byte)
-	out := (*bufPtr)[:totalLen]
+	var bufPtr *[]byte
+	var out []byte
+	if totalLen <= 4096 {
+		bufPtr = udpBufPool.Get().(*[]byte)
+		out = (*bufPtr)[:totalLen]
+	} else {
+		out = make([]byte, totalLen)
+	}
 
 	hdrByte := byte(0x40 | (salt[0] & 0x3F))
 	out[0] = hdrByte
@@ -293,7 +300,9 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	copy(out[9:17], tag[:])
 
 	_, err := s.PacketConn.WriteTo(out, addr)
-	udpBufPool.Put(bufPtr)
+	if bufPtr != nil {
+		udpBufPool.Put(bufPtr)
+	}
 	if err != nil {
 		return 0, err
 	}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/option"
+	singbufio "github.com/sagernet/sing/common/bufio"
 )
 
 func TestFrameAndReorder(t *testing.T) {
@@ -121,5 +122,34 @@ func TestOutboundRegistration(t *testing.T) {
 	}
 	if ob.Type() != Type || ob.Tag() != "whynet-out" {
 		t.Fatalf("unexpected outbound metadata: type=%s tag=%s", ob.Type(), ob.Tag())
+	}
+}
+
+type bufTrackConn struct {
+	net.Conn
+	rxBuf int
+	txBuf int
+}
+
+func (b *bufTrackConn) SetReadBuffer(n int) error  { b.rxBuf = n; return nil }
+func (b *bufTrackConn) SetWriteBuffer(n int) error { b.txBuf = n; return nil }
+
+func TestStealthPacketConnBufferUnwrap(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	base := &bufTrackConn{Conn: c1}
+	unbind := singbufio.NewUnbindPacketConn(base)
+	stealth := NewStealthPacketConn(unbind, "unwrap-test")
+
+	if err := stealth.SetReadBuffer(7 * 1024 * 1024); err != nil {
+		t.Fatalf("SetReadBuffer: %v", err)
+	}
+	if err := stealth.SetWriteBuffer(7 * 1024 * 1024); err != nil {
+		t.Fatalf("SetWriteBuffer: %v", err)
+	}
+	if base.rxBuf != 7*1024*1024 || base.txBuf != 7*1024*1024 {
+		t.Fatalf("expected buffer settings to reach underlying UDP socket, got rx=%d tx=%d", base.rxBuf, base.txBuf)
 	}
 }
