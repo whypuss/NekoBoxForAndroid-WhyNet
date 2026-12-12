@@ -153,3 +153,30 @@ func TestStealthPacketConnBufferUnwrap(t *testing.T) {
 		t.Fatalf("expected buffer settings to reach underlying UDP socket, got rx=%d tx=%d", base.rxBuf, base.txBuf)
 	}
 }
+
+func TestHybridClientCloseWithActiveUDPNoDeadlock(t *testing.T) {
+	cli, err := newHybridClient(nil, Options{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 8443},
+		Token:         "deadlock-regression-token",
+		Mode:          "hybrid",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc1 := cli.listenUDP()
+	pc2 := cli.listenUDP()
+	_ = pc1
+	_ = pc2
+
+	done := make(chan struct{})
+	go func() {
+		_ = cli.close()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("hybridClient.close() deadlocked with active UDP associations!")
+	}
+}

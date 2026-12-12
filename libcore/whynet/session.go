@@ -1375,17 +1375,28 @@ func (c *hybridClient) close() error {
 		_ = ul.close()
 	}
 	c.streamMu.Lock()
+	streamCopy := make([]*hybridStream, 0, len(c.streams))
 	for id, st := range c.streams {
-		st.closeLocal(io.ErrClosedPipe)
+		streamCopy = append(streamCopy, st)
 		delete(c.streams, id)
 	}
 	c.streamMu.Unlock()
+	for _, st := range streamCopy {
+		st.closeLocal(io.ErrClosedPipe)
+	}
+
+	// Snapshot and unlock BEFORE calling pc.Close() — pc.Close() acquires c.udpMu,
+	// so holding c.udpMu across pc.Close() caused a permanent self-deadlock on disconnect!
 	c.udpMu.Lock()
+	udpCopy := make([]*udpPacketConn, 0, len(c.udpAssocs))
 	for id, pc := range c.udpAssocs {
-		_ = pc.Close()
+		udpCopy = append(udpCopy, pc)
 		delete(c.udpAssocs, id)
 	}
 	c.udpMu.Unlock()
+	for _, pc := range udpCopy {
+		_ = pc.Close()
+	}
 	return nil
 }
 

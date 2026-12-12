@@ -252,12 +252,13 @@ class BaseService {
                 try {
                     runCatching { data.connectingJob?.cancelAndJoin() }
                     data.connectingJob = null
-                    // Run blocking native/TUN/Go close on IO dispatcher with bounded timeout
-                    // so stopRunner can never deadlock the main thread or stick in State.Stopping.
-                    withContext(Dispatchers.IO) {
-                        withTimeoutOrNull(4000L) {
-                            runCatching { killProcesses() }.onFailure { Logs.w(it) }
-                        }
+                    // Launch blocking native/TUN/Go close on an independent IO job and join()
+                    // with a true cancellable suspension timeout so stopRunner NEVER sticks in State.Stopping.
+                    val closeJob = runOnIoDispatcher {
+                        runCatching { killProcesses() }.onFailure { Logs.w(it) }
+                    }
+                    withTimeoutOrNull(3500L) {
+                        closeJob.join()
                     }
                     val data = data
                     if (data.closeReceiverRegistered) {
