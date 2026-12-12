@@ -224,6 +224,16 @@
     <string name="whynet_mode" translatable="false">Mode</string>
     <string name="whynet_pin_sha256" translatable="false">Pin SHA256</string>
     <string name="whynet_udp_port" translatable="false">UDP Port (0 = same as TCP)</string>
+    <string name="action_masque" translatable="false">MASQUE</string>
+    <string name="masque_private_key" translatable="false">Private Key (ECDSA Base64/PEM)</string>
+    <string name="masque_public_key" translatable="false">Server Public Key (SPKI Base64/PEM)</string>
+    <string name="masque_ip" translatable="false">Tunnel IPv4</string>
+    <string name="masque_ipv6" translatable="false">Tunnel IPv6</string>
+    <string name="masque_uri" translatable="false">Connect URI</string>
+    <string name="masque_dns" translatable="false">Tunnel DNS (comma-separated)</string>
+    <string name="masque_udp" translatable="false">Enable UDP</string>
+    <string name="masque_remote_dns" translatable="false">Remote DNS Resolve</string>
+    <string name="masque_congestion" translatable="false">Congestion Controller (bbr / cubic)</string>
     <string name="action_hysteria" translatable="false">Hysteria</string>
     <string name="action_ssh" translatable="false">SSH</string>
     <string name="action_wireguard" translatable="false">WireGuard</string>

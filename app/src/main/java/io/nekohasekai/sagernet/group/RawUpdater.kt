@@ -23,6 +23,7 @@ import libcore.Libcore
 import moe.matsuri.nb4a.Protocols
 import moe.matsuri.nb4a.proxy.anytls.AnyTLSBean
 import moe.matsuri.nb4a.proxy.whynet.WhyNetBean
+import moe.matsuri.nb4a.proxy.masque.MasqueBean
 import moe.matsuri.nb4a.proxy.config.ConfigBean
 import moe.matsuri.nb4a.utils.Util
 import org.ini4j.Ini
@@ -235,9 +236,7 @@ object RawUpdater : GroupUpdater() {
 
             try {
 
-                val yaml = Yaml().apply {
-                    addTypeDescription(TypeDescription(String::class.java, "str"))
-                }.loadAs(text, Map::class.java)
+                val yaml = parseClashYamlMap(text)
 
                 val globalClientFingerprint = yaml["global-client-fingerprint"]?.toString() ?: ""
 
@@ -246,7 +245,7 @@ object RawUpdater : GroupUpdater() {
                 ))) {
                     // Note: YAML numbers parsed as "Long"
 
-                    when (proxy["type"] as String) {
+                    when (proxy["type"]?.toString()?.lowercase()) {
                         "socks5" -> {
                             proxies.add(SOCKSBean().apply {
                                 serverAddress = proxy["server"] as String
@@ -539,6 +538,40 @@ object RawUpdater : GroupUpdater() {
                             proxies.add(bean)
                         }
 
+                        "masque" -> {
+                            val bean = MasqueBean()
+                            for (opt in proxy) {
+                                if (opt.value == null) continue
+                                when (opt.key.replace("_", "-")) {
+                                    "name" -> bean.name = opt.value.toString()
+                                    "server" -> bean.serverAddress = opt.value.toString()
+                                    "port" -> bean.serverPort = opt.value.toString().toIntOrNull() ?: 443
+                                    "private-key" -> bean.privateKey = opt.value.toString()
+                                    "public-key" -> bean.publicKey = opt.value.toString()
+                                    "ip" -> bean.ip = opt.value.toString()
+                                    "ipv6" -> bean.ipv6 = opt.value.toString()
+                                    "uri" -> bean.uri = opt.value.toString()
+                                    "sni" -> bean.sni = opt.value.toString()
+                                    "mtu" -> bean.mtu = opt.value.toString().toIntOrNull() ?: 1280
+                                    "udp" -> bean.udp =
+                                        opt.value.toString() == "true" || opt.value.toString() == "1"
+                                    "remote-dns-resolve" -> bean.remoteDnsResolve =
+                                        opt.value.toString() == "true" || opt.value.toString() == "1"
+                                    "congestion-controller" -> bean.congestionController =
+                                        opt.value.toString()
+                                    "dns" -> {
+                                        bean.dns = when (val v = opt.value) {
+                                            is List<*> -> v.mapNotNull { it?.toString()?.trim() }
+                                                .filter { it.isNotEmpty() }
+                                                .joinToString(",")
+                                            else -> v.toString()
+                                        }
+                                    }
+                                }
+                            }
+                            proxies.add(bean)
+                        }
+
                         "hysteria" -> {
                             val bean = HysteriaBean()
                             bean.protocolVersion = 1
@@ -696,7 +729,7 @@ object RawUpdater : GroupUpdater() {
                     }
                 }
                 return proxies
-            } catch (e: YAMLException) {
+            } catch (e: Exception) {
                 Logs.w(e)
             }
         } else if (text.contains("[Interface]")) {
@@ -733,6 +766,35 @@ object RawUpdater : GroupUpdater() {
         }
 
         return null
+    }
+
+    private fun parseClashYamlMap(text: String): Map<*, *> {
+        val loader = Yaml().apply {
+            addTypeDescription(TypeDescription(String::class.java, "str"))
+        }
+        return try {
+            loader.loadAs(text, Map::class.java)
+        } catch (e: Exception) {
+            val match = Regex("(?m)^proxies:\\s*$").find(text) ?: throw e
+            val after = text.substring(match.range.first)
+            val lines = after.lines()
+            val sb = StringBuilder()
+            sb.append(lines.first()).append('\n')
+            for (i in 1 until lines.size) {
+                val line = lines[i]
+                val trimmed = line.trimStart()
+                if (trimmed.isNotEmpty() && !trimmed.startsWith("#") &&
+                    !line.startsWith(" ") && !line.startsWith("\t") && !line.startsWith("-") &&
+                    Regex("^[A-Za-z0-9_-]+\\s*:").containsMatchIn(line)
+                ) {
+                    break
+                }
+                sb.append(line.replace("\t", "  ")).append('\n')
+            }
+            Yaml().apply {
+                addTypeDescription(TypeDescription(String::class.java, "str"))
+            }.loadAs(sb.toString(), Map::class.java)
+        }
     }
 
     fun clashCipher(cipher: String): String {

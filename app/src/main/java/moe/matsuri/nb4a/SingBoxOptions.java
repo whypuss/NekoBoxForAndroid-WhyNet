@@ -4699,4 +4699,68 @@ public class SingBoxOptions {
 
     }
 
+    public static class Outbound_MasqueOptions extends Outbound {
+
+        // Generate note: nested type DialerOptions
+        public String detour;
+
+        public String bind_interface;
+
+        public String inet4_bind_address;
+
+        public String inet6_bind_address;
+
+        public String protect_path;
+
+        public Integer routing_mark;
+
+        public Boolean reuse_addr;
+
+        public String connect_timeout;
+
+        public Boolean tcp_fast_open;
+
+        public Boolean tcp_multi_path;
+
+        public Boolean udp_fragment;
+
+        public String domain_strategy;
+
+        public String network_strategy;
+
+        public List<String> network_type;
+
+        public List<String> fallback_network_type;
+
+        public String fallback_delay;
+
+        // Generate note: nested type ServerOptions
+        public String server;
+
+        public Integer server_port;
+
+        public String private_key;
+
+        public String public_key;
+
+        public String ip;
+
+        public String ipv6;
+
+        public String uri;
+
+        public String sni;
+
+        public Integer mtu;
+
+        public Boolean udp;
+
+        public Boolean remote_dns_resolve;
+
+        public List<String> dns;
+
+        public String congestion_controller;
+
+    }
+
 }

@@ -16,6 +16,7 @@ import io.nekohasekai.sagernet.fmt.trojan_go.parseTrojanGo
 import io.nekohasekai.sagernet.fmt.v2ray.parseV2Ray
 import moe.matsuri.nb4a.proxy.anytls.parseAnytls
 import moe.matsuri.nb4a.proxy.whynet.parseWhyNet
+import moe.matsuri.nb4a.proxy.masque.parseMasque
 import moe.matsuri.nb4a.utils.JavaUtil.gson
 import moe.matsuri.nb4a.utils.Util
 import okhttp3.HttpUrl
@@ -222,6 +223,13 @@ suspend fun parseProxies(text: String): List<AbstractBean> {
             Logs.d("Try parse whynet link: $this")
             runCatching {
                 entities.add(parseWhyNet(this))
+            }.onFailure {
+                Logs.w(it)
+            }
+        } else if (startsWith("masque://")) {
+            Logs.d("Try parse masque link: $this")
+            runCatching {
+                entities.add(parseMasque(this))
             }.onFailure {
                 Logs.w(it)
             }

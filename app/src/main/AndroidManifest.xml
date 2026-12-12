@@ -135,6 +135,7 @@
                 <data android:scheme="naive+quic" />
                 <data android:scheme="hysteria" />
                 <data android:scheme="whynet" />
+                <data android:scheme="masque" />
 
             </intent-filter>
 
@@ -196,6 +197,9 @@
             android:configChanges="uiMode" />
         <activity
             android:name="moe.matsuri.nb4a.proxy.whynet.WhyNetSettingsActivity"
+            android:configChanges="uiMode" />
+        <activity
+            android:name="moe.matsuri.nb4a.proxy.masque.MasqueSettingsActivity"
             android:configChanges="uiMode" />
         <activity
             android:name="moe.matsuri.nb4a.proxy.config.ConfigSettingActivity"
