@@ -3,6 +3,7 @@ package configbuilder
 
 import (
 	"encoding/json"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -66,6 +67,9 @@ func TestBuildSingBoxConfigPortRangesClashSecretAndCoreOverride(t *testing.T) {
 }
 
 func TestBuildSingBoxConfigPerAppBypassPathRegexSafariAndSpacedProcessName(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("macOS .app bundle path test")
+	}
 	st := store.DefaultState()
 	st.AppProxy.AppActions = map[string]string{
 		"com.google.Chrome": "bypass",
