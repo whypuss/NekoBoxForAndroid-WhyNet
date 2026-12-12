@@ -20,4 +20,6 @@ jniLibs/
 /external
 
 release.keystore
-dist/
+/dist/
+/dist-android/
+/release-dist/
