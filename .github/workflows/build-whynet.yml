@@ -1,4 +1,4 @@
-name: Build & Release NekoBox (macOS + Windows + Android)
+name: Build & Release NekoBox (macOS + Windows + OpenWrt + Android)
 
 on:
   push:
@@ -266,9 +266,95 @@ jobs:
           path: dist-windows/
           if-no-files-found: error
 
+  build-openwrt:
+    name: Build OpenWrt Packages (.ipk + .tar.gz for x86_64, arm64, armv7)
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: auto
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: mac/core/go.mod
+          cache-dependency-path: mac/core/go.sum
+
+      - name: Resolve OpenWrt Version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
+            VER="${{ github.event.inputs.release_tag }}"
+            VER="${VER#v}"
+          else
+            VER="$(grep -E '^VERSION_NAME=' nb4a.properties | cut -d= -f2)"
+            VER="${VER:-1.7.3}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved OpenWrt version: ${VER}"
+
+      - name: Build OpenWrt Binaries, .tar.gz & .ipk Packages
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p dist-openwrt
+          cd mac/core
+          SING_VER="$(go list -m -f '{{.Version}}' github.com/sagernet/sing-box | sed 's/^v//')"
+          MIHOMO_VER="$(go list -m -f '{{.Version}}' github.com/metacubex/mihomo | sed 's/^v//')"
+          TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_v2ray_api"
+          LDFLAGS="-s -w -checklinkname=0 -X nekobox-mac/internal/engine.AppVersion=${VER}-openwrt -X github.com/sagernet/sing-box/constant.Version=${SING_VER} -X github.com/metacubex/mihomo/constant.Version=${MIHOMO_VER}"
+
+          build_arch() {
+            local GO_ARCH="$1"
+            local GO_ARM="$2"
+            local LABEL="$3"
+            local OPKG_ARCH="$4"
+            local OUT_BIN="/tmp/nekobox-openwrt-${LABEL}"
+
+            if [ -n "$GO_ARM" ]; then
+              CGO_ENABLED=0 GOOS=linux GOARCH="$GO_ARCH" GOARM="$GO_ARM" go build -tags "$TAGS" -ldflags "$LDFLAGS" -o "$OUT_BIN" ./cmd/nekobox-core
+            else
+              CGO_ENABLED=0 GOOS=linux GOARCH="$GO_ARCH" go build -tags "$TAGS" -ldflags "$LDFLAGS" -o "$OUT_BIN" ./cmd/nekobox-core
+            fi
+
+            local STAGE="/tmp/stage-${LABEL}"
+            rm -rf "$STAGE"
+            mkdir -p "$STAGE"
+            cp "$OUT_BIN" "$STAGE/nekobox"
+            cp ../../openwrt/nekobox.init "$STAGE/nekobox.init"
+            cp ../../openwrt/luci-app-nekobox.json "$STAGE/luci-app-nekobox.json"
+            cp ../../openwrt/luci-app-nekobox-acl.json "$STAGE/luci-app-nekobox-acl.json"
+            cp ../../openwrt/nekobox-luci.js "$STAGE/nekobox-luci.js"
+            cp ../assets/yacd.zip "$STAGE/yacd.zip"
+            tar -czf "../../dist-openwrt/nekobox-openwrt-${VER}-linux-${LABEL}.tar.gz" -C "$STAGE" .
+
+            bash ../../openwrt/build-ipk.sh "$VER" "$OPKG_ARCH" "$OUT_BIN" "../assets/yacd.zip" \
+              "$(pwd)/../../dist-openwrt/nekobox_${VER}_${OPKG_ARCH}.ipk"
+            rm -rf "$STAGE" "$OUT_BIN"
+          }
+
+          build_arch amd64 "" amd64 x86_64
+          build_arch arm64 "" arm64 aarch64_generic
+          build_arch arm 7 armv7 arm_cortex-a7
+
+          cd ../../dist-openwrt
+          ls -lh
+          sha256sum *.ipk *.tar.gz > SHA256SUMS-openwrt.txt
+          cat SHA256SUMS-openwrt.txt
+
+      - name: Upload OpenWrt Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nekobox-openwrt-pkgs
+          path: dist-openwrt/
+          if-no-files-found: error
+
   publish-release:
-    name: Publish Unified GitHub Release (macOS + Windows + Android)
-    needs: [build-android, build-macos, build-windows]
+    name: Publish Unified GitHub Release (macOS + Windows + OpenWrt + Android)
+    needs: [build-android, build-macos, build-windows, build-openwrt]
     if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
     runs-on: ubuntu-latest
     steps:
@@ -293,6 +379,12 @@ jobs:
           name: nekobox-windows-exes
           path: release-dist
 
+      - name: Download OpenWrt Packages
+        uses: actions/download-artifact@v4
+        with:
+          name: nekobox-openwrt-pkgs
+          path: release-dist
+
       - name: Combine Checksums & Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -304,26 +396,32 @@ jobs:
           VER="${TAG#v}"
 
           cd release-dist
-          rm -f SHA256SUMS-android.txt SHA256SUMS-macos.txt SHA256SUMS-windows.txt
-          sha256sum *.dmg *.exe *.apk > SHA256SUMS.txt
+          rm -f SHA256SUMS-android.txt SHA256SUMS-macos.txt SHA256SUMS-windows.txt SHA256SUMS-openwrt.txt
+          sha256sum *.dmg *.exe *.ipk *.tar.gz *.apk > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
           NOTES_FILE="$(mktemp)"
           cat > "$NOTES_FILE" <<EOF
-          ## NekoBox ${TAG} (macOS + Windows + Android 統一發佈)
+          ## NekoBox ${TAG} (macOS + Windows + OpenWrt + Android 統一發佈)
 
-          統一倉庫管理 macOS、Windows 與 Android 三平台客戶端，全面採用全新「藍貓紙盒」品牌 Logo。
+          統一倉庫管理 macOS、Windows、OpenWrt 路由器與 Android 四平台客戶端，全面採用全新「藍貓紙盒」品牌 Logo。
 
           ### 協議與核心亮點
+          - **OpenWrt 路由器 (\`nekobox_${VER}_*.ipk\` / \`nekobox-openwrt-${VER}-linux-*.tar.gz\`)**：
+            - 支援 **x86_64 軟路由**、**ARM64 (R2S/R4S/R5S/MT798x/樹莓派)**、**ARMv7**
+            - 內建 \`procd\` 開機自啟守護進程 + LuCI「服務 → NekoBox」側邊欄入口 + 網頁管理介面（\`http://<路由器IP>:19850\`）
+            - 預設開啟 \`AllowLAN\` 與 \`TUN\` 模式，支援 **WhyNet / MASQUE / Snell v4–v6 / NaiveProxy H2/H3 / AnyTLS / REALITY / Hy2**
           - **Windows (\`NekoBox-Windows-${VER}-amd64.exe\` / \`x86.exe\` / \`arm64.exe\`)**：
-            - 單一綠色免安裝 \`.exe\`（無黑框視窗、內嵌藍貓圖示與原生系統匣常駐選單、自動以 Edge 獨立 App 視窗開啟 Liquid Glass 3.0 介面）
-            - 原生 Windows 系統代理即時生效（註冊表 + \`wininet.dll\` 刷新）、開機自啟、TUN 模式（\`wintun\`）
-            - 完整三內核（sing-box + Xray-core + Mihomo）+ **WhyNet / MASQUE / Snell v4–v6 / NaiveProxy H2/H3 / AnyTLS / REALITY**
+            - 單一綠色免安裝 \`.exe\`（無黑框視窗、內嵌藍貓圖示與原生系統匣常駐選單、Edge 獨立視窗、WinINET 即時系統代理與 TUN 模式）
           - **macOS (\`Nekobox-Mac-${VER}-*.dmg\`)**：
-            - 原生 **WhyNet (WhyTLS + WhyUDP)**、原生 **Snell v4–v6**、原生 **NaiveProxy (H2/H3 + Padding + UoT)**、完整三內核與 Liquid Glass 3.0 液態玻璃介面
+            - 原生 **WhyNet / Snell v4–v6 / NaiveProxy H2/H3** + 完整三內核與 Liquid Glass 3.0 介面
           - **Android (\`NekoBox-${VER}-*.apk\`)**：
-            - 原生內建 **WhyNet / MASQUE / Snell v4–v6 / NaiveProxy (免裝插件 APK) / AnyReality**
-            - Package ID：\`moe.nb4a.whynet\`（沿用原簽名金鑰，可直接覆蓋升級不遺失節點）
+            - 原生內建 **WhyNet / MASQUE / Snell v4–v6 / NaiveProxy (免裝插件 APK) / AnyReality**（\`moe.nb4a.whynet\` 直接覆蓋升級）
+
+          ### OpenWrt 一鍵 SSH 安裝 / 升級
+          \`\`\`sh
+          sh -c "\$(curl -fsSL https://raw.githubusercontent.com/whypuss/nekobox/main/openwrt/install-openwrt.sh)"
+          \`\`\`
 
           ### macOS 一鍵免隔離安裝
           \`\`\`bash
@@ -337,10 +435,10 @@ jobs:
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" *.dmg *.exe *.apk SHA256SUMS.txt --clobber
-            gh release edit "$TAG" --title "NekoBox ${TAG} (macOS + Windows + Android)" --notes-file "$NOTES_FILE"
+            gh release upload "$TAG" *.dmg *.exe *.ipk *.tar.gz *.apk SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --title "NekoBox ${TAG} (macOS + Windows + OpenWrt + Android)" --notes-file "$NOTES_FILE"
           else
-            gh release create "$TAG" *.dmg *.exe *.apk SHA256SUMS.txt \
-              --title "NekoBox ${TAG} (macOS + Windows + Android)" \
+            gh release create "$TAG" *.dmg *.exe *.ipk *.tar.gz *.apk SHA256SUMS.txt \
+              --title "NekoBox ${TAG} (macOS + Windows + OpenWrt + Android)" \
               --notes-file "$NOTES_FILE"
           fi

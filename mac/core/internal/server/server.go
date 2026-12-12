@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -58,7 +59,19 @@ func isLoopbackHost(hostPort string) bool {
 		h = parsedHost
 	}
 	h = strings.Trim(strings.ToLower(h), "[]")
-	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+	if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+		return true
+	}
+	// On OpenWrt / Linux routers, allow LAN / private IP & local router hostnames.
+	if runtime.GOOS == "linux" {
+		if ip := net.ParseIP(h); ip != nil {
+			return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+		}
+		if h == "openwrt" || strings.HasSuffix(h, ".lan") || strings.HasSuffix(h, ".local") {
+			return true
+		}
+	}
+	return false
 }
 
 func isAllowedOrigin(origin string) bool {

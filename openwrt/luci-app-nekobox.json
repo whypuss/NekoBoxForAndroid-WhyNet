@@ -1,0 +1,13 @@
+{
+	"admin/services/nekobox": {
+		"title": "NekoBox",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "nekobox"
+		},
+		"depends": {
+			"acl": [ "luci-app-nekobox" ]
+		}
+	}
+}

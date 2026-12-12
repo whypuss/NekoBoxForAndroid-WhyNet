@@ -47,7 +47,7 @@ import (
 	"nekobox-mac/internal/xraybridge"
 )
 
-var AppVersion = "1.7.2-mac"
+var AppVersion = "1.7.3-mac"
 
 type State string
 

@@ -23,4 +23,5 @@ release.keystore
 /dist/
 /dist-android/
 /dist-windows/
+/dist-openwrt/
 /release-dist/

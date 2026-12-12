@@ -1,0 +1,10 @@
+{
+	"luci-app-nekobox": {
+		"description": "Grant access to NekoBox Web UI menu",
+		"read": {
+			"ubus": {
+				"service": [ "list" ]
+			}
+		}
+	}
+}
