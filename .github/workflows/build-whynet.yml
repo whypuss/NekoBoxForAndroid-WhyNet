@@ -1,4 +1,4 @@
-name: Build & Release NekoBox WhyNet APK
+name: Build & Release NekoBox (macOS + Android)
 
 on:
   push:
@@ -9,15 +9,19 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional GitHub Release tag (e.g. v1.4.2-whynet1)"
+        description: "Optional GitHub Release tag (e.g. v1.7.0)"
         required: false
 
 permissions:
   contents: write
 
+concurrency:
+  group: nekobox-unified-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
-    name: Build LibCore & Signed OSS APK
+  build-android:
+    name: Build Android Signed APKs
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -55,14 +59,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/libs/libcore.aar
-          key: libcore-v1-${{ hashFiles('.github/workflows/build-whynet.yml', 'golang_status', 'libcore_status') }}
+          key: libcore-v2-${{ hashFiles('.github/workflows/build-whynet.yml', 'golang_status', 'libcore_status') }}
 
-      - name: Fetch Go Dependencies & Test WhyNet Core
+      - name: Fetch Go Dependencies & Test Android LibCore
         if: steps.libcore-cache.outputs.cache-hit != 'true'
         run: |
           export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/25.0.8775105"
           bash buildScript/lib/core/get_source.sh
-          (cd libcore && go test -v ./whynet)
+          (cd libcore && go test -v ./whynet/... ./masque/... ./snell/... ./naive/...)
 
       - name: Build LibCore AAR
         if: steps.libcore-cache.outputs.cache-hit != 'true'
@@ -103,24 +107,112 @@ jobs:
 
       - name: Verify APK Signatures & Checksums
         run: |
-          mkdir -p dist
-          find app/build/outputs/apk/oss/release -name '*.apk' -exec cp {} dist/ \;
-          ls -lh dist/
-          for apk in dist/*.apk; do
+          mkdir -p dist-android
+          find app/build/outputs/apk/oss/release -name '*.apk' -exec cp {} dist-android/ \;
+          ls -lh dist-android/
+          for apk in dist-android/*.apk; do
             echo "Verifying $apk ..."
             "${ANDROID_HOME}/build-tools/35.0.1/apksigner" verify --print-certs "$apk"
           done
-          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
-          cat dist/SHA256SUMS.txt
+          (cd dist-android && sha256sum *.apk > SHA256SUMS-android.txt)
+          cat dist-android/SHA256SUMS-android.txt
 
-      - name: Upload Build Artifacts
+      - name: Upload Android Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: NekoBox-WhyNet-APKs
-          path: dist/
+          name: nekobox-android-apks
+          path: dist-android/
+          if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
+  build-macos:
+    name: Build macOS DMGs (Universal + arm64 + x64)
+    runs-on: macos-latest
+    env:
+      GOTOOLCHAIN: auto
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: mac/core/go.mod
+          cache-dependency-path: mac/core/go.sum
+
+      - name: Resolve macOS Version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
+            VER="${{ github.event.inputs.release_tag }}"
+            VER="${VER#v}"
+          else
+            VER="$(grep -E '^VERSION_NAME=' nb4a.properties | cut -d= -f2)"
+            VER="${VER:-1.7.0}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved macOS version: ${VER}"
+
+      - name: Run macOS Tri-Core + WhyNet + Naive Unit Tests
+        working-directory: mac
+        run: make test
+
+      - name: Build & Package macOS DMGs
+        working-directory: mac
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY || '-' }}
+          NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_ID }}
+          NOTARY_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+        run: |
+          rm -f dist/*.dmg dist/SHA256SUMS*.txt
+          make dmg-all
+          (cd dist && shasum -a 256 *.dmg > SHA256SUMS-macos.txt)
+          cat dist/SHA256SUMS-macos.txt
+
+      - name: Verify Universal & Single-Arch Binaries
+        working-directory: mac
+        run: |
+          lipo -info build/core/nekobox-core-arm64 | grep -q "arm64"
+          lipo -info build/core/nekobox-core-amd64 | grep -q "x86_64"
+          lipo -info build/core/nekobox-core | grep -q "arm64"
+          lipo -info build/core/nekobox-core | grep -q "x86_64"
+          ./build/core/nekobox-core --version
+          ls -lh dist/
+
+      - name: Upload macOS Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nekobox-macos-dmgs
+          path: |
+            mac/dist/*.dmg
+            mac/dist/SHA256SUMS-macos.txt
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Unified GitHub Release (macOS + Android)
+    needs: [build-android, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download Android APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: nekobox-android-apks
+          path: release-dist
+
+      - name: Download macOS DMGs
+        uses: actions/download-artifact@v4
+        with:
+          name: nekobox-macos-dmgs
+          path: release-dist
+
+      - name: Combine Checksums & Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -128,7 +220,48 @@ jobs:
           if [ -z "$TAG" ]; then
             TAG="${GITHUB_REF#refs/tags/}"
           fi
-          gh release delete "$TAG" --yes 2>/dev/null || true
-          gh release create "$TAG" dist/*.apk dist/SHA256SUMS.txt \
-            --title "NekoBox WhyNet ${TAG}" \
-            --notes "Based on MatsuriDayo/NekoBoxForAndroid (1.4.2) with native WhyNet (TLS 1.3 + QUIC dual-transport hybrid acceleration) protocol support in libcore.\n\n- Package ID: \`moe.nb4a.whynet\` (installs side-by-side with official NekoBox)\n- Native \`whynet://\` URI import/export, QR scan, manual profile editor, and Clash YAML import\n- Recommended APK for modern Android phones: \`*-arm64-v8a.apk\`"
+          VER="${TAG#v}"
+
+          cd release-dist
+          rm -f SHA256SUMS-android.txt SHA256SUMS-macos.txt
+          sha256sum *.dmg *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<EOF
+          ## NekoBox ${TAG} (macOS + Android 統一發佈)
+
+          統一倉庫管理 macOS 桌面端與 Android 手機端，全面換裝全新「藍貓紙盒」品牌 Logo。
+
+          ### 協議與核心亮點
+          - **macOS (`Nekobox-Mac-${VER}-*.dmg`)**：
+            - 新增原生 **WhyNet (WhyTLS + WhyUDP)** 協議支援（完整支援 \`whynet://\`、Clash YAML、手動編輯與 URL 測速）
+            - 升級原生 **Snell v4 / v5 / v6**（直走 sing-box 1.14 原生 Snell，支援 Surge/Shadowrocket Base64 連結與 v6 \`mode\`）
+            - 升級原生 **NaiveProxy (HTTP/2 uTLS + HTTP/3 QUIC BBRv2 + Variant-1 Padding + UoT)**
+            - 保留完整三内核（sing-box + Xray-core + Mihomo）與 Liquid Glass 3.0 液態玻璃介面
+          - **Android (`NekoBox-${VER}-*.apk`)**：
+            - 原生內建 **Snell (v4 / v5 / v6)**（相容 \`why666\` \`snell://\`、Shadowrocket Base64 與 Clash YAML）
+            - 原生內建 **NaiveProxy**（\`naive+https://\` / \`naive+quic://\` / \`http2://\` / \`http3://\`，免安裝外部插件 APK）
+            - 新增 **AnyReality**（AnyTLS 支援 REALITY \`pbk\` / \`sid\`）
+            - 完整保留 **WhyNet** 與 **Cloudflare WARP MASQUE**，Room v9 無損遷移不遺失舊節點
+            - Package ID：\`moe.nb4a.whynet\`（沿用原簽名金鑰，可直接覆蓋升級）
+
+          ### macOS 一鍵免隔離安裝
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/whypuss/nekobox/main/mac/scripts/install.sh | bash
+          \`\`\`
+
+          ### SHA-256 校驗
+          \`\`\`
+          $(cat SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" *.dmg *.apk SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --title "NekoBox ${TAG} (macOS + Android)" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" *.dmg *.apk SHA256SUMS.txt \
+              --title "NekoBox ${TAG} (macOS + Android)" \
+              --notes-file "$NOTES_FILE"
+          fi

@@ -23,10 +23,19 @@ fun buildSingBoxOutboundAnyTLSBean(bean: AnyTLSBean): SingBoxOptions.Outbound_An
             bean.certificates.blankAsNull()?.let {
                 certificate = it
             }
-            bean.utlsFingerprint.blankAsNull()?.let {
+            val fp = bean.utlsFingerprint.blankAsNull()
+                ?: if (!bean.realityPubKey.isNullOrBlank()) "chrome" else null
+            fp?.let {
                 utls = SingBoxOptions.OutboundUTLSOptions().apply {
                     enabled = true
                     fingerprint = it
+                }
+            }
+            bean.realityPubKey.blankAsNull()?.let { pubKey ->
+                reality = SingBoxOptions.OutboundRealityOptions().apply {
+                    enabled = true
+                    public_key = pubKey
+                    short_id = bean.realityShortId.blankAsNull()
                 }
             }
             bean.echConfig.blankAsNull()?.let {
@@ -57,6 +66,13 @@ fun AnyTLSBean.toUri(): String {
     if (!utlsFingerprint.isNullOrBlank()) {
         builder.addQueryParameter("fp", utlsFingerprint)
     }
+    if (!realityPubKey.isNullOrBlank()) {
+        builder.addQueryParameter("security", "reality")
+        builder.addQueryParameter("pbk", realityPubKey)
+        if (!realityShortId.isNullOrBlank()) {
+            builder.addQueryParameter("sid", realityShortId)
+        }
+    }
     return builder.toLink("anytls")
 }
 
@@ -76,6 +92,12 @@ fun parseAnytls(url: String): AnyTLSBean {
         }
         link.queryParameter("fp")?.let {
             utlsFingerprint = it
+        }
+        link.queryParameter("pbk")?.let {
+            realityPubKey = it
+        }
+        link.queryParameter("sid")?.let {
+            realityShortId = it
         }
     }
 }

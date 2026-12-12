@@ -3,6 +3,8 @@ package libcore
 import (
 	"context"
 	"libcore/masque"
+	"libcore/naive"
+	"libcore/snell"
 	"libcore/whynet"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -82,6 +84,8 @@ func nekoboxAndroidOutboundRegistry() *outbound.Registry {
 	anytls.RegisterOutbound(registry)
 	whynet.RegisterOutbound(registry)
 	masque.RegisterOutbound(registry)
+	snell.RegisterOutbound(registry)
+	naive.RegisterOutbound(registry)
 
 	hysteria.RegisterOutbound(registry)
 	tuic.RegisterOutbound(registry)

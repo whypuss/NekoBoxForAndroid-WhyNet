@@ -19,6 +19,7 @@ object TypeMap : HashMap<String, Int>() {
         this["anytls"] = ProxyEntity.TYPE_ANYTLS
         this["whynet"] = ProxyEntity.TYPE_WHYNET
         this["masque"] = ProxyEntity.TYPE_MASQUE
+        this["snell"] = ProxyEntity.TYPE_SNELL
         this["neko"] = ProxyEntity.TYPE_NEKO
         this["config"] = ProxyEntity.TYPE_CONFIG
     }

@@ -7,6 +7,7 @@ import io.nekohasekai.sagernet.fmt.AbstractBean
 import io.nekohasekai.sagernet.fmt.http.HttpBean
 import io.nekohasekai.sagernet.fmt.hysteria.HysteriaBean
 import io.nekohasekai.sagernet.fmt.hysteria.parseHysteria1Json
+import io.nekohasekai.sagernet.fmt.naive.NaiveBean
 import io.nekohasekai.sagernet.fmt.shadowsocks.ShadowsocksBean
 import io.nekohasekai.sagernet.fmt.shadowsocks.parseShadowsocks
 import io.nekohasekai.sagernet.fmt.socks.SOCKSBean
@@ -24,6 +25,7 @@ import moe.matsuri.nb4a.Protocols
 import moe.matsuri.nb4a.proxy.anytls.AnyTLSBean
 import moe.matsuri.nb4a.proxy.whynet.WhyNetBean
 import moe.matsuri.nb4a.proxy.masque.MasqueBean
+import moe.matsuri.nb4a.proxy.snell.SnellBean
 import moe.matsuri.nb4a.proxy.config.ConfigBean
 import moe.matsuri.nb4a.utils.Util
 import org.ini4j.Ini
@@ -511,6 +513,17 @@ object RawUpdater : GroupUpdater() {
                                         val alpn = (opt.value as? (List<String>))
                                         bean.alpn = alpn?.joinToString("\n")
                                     }
+
+                                    "reality-opts" -> (opt.value as? Map<String, Any?>)?.also {
+                                        for (realityOpt in it) {
+                                            when (realityOpt.key) {
+                                                "public-key" -> bean.realityPubKey =
+                                                    realityOpt.value?.toString()
+                                                "short-id" -> bean.realityShortId =
+                                                    realityOpt.value?.toString()
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             proxies.add(bean)
@@ -567,6 +580,54 @@ object RawUpdater : GroupUpdater() {
                                             else -> v.toString()
                                         }
                                     }
+                                }
+                            }
+                            proxies.add(bean)
+                        }
+
+                        "snell" -> {
+                            val bean = SnellBean()
+                            for (opt in proxy) {
+                                if (opt.value == null) continue
+                                when (opt.key.replace("_", "-")) {
+                                    "name" -> bean.name = opt.value.toString()
+                                    "server" -> bean.serverAddress = opt.value.toString()
+                                    "port" -> bean.serverPort = opt.value.toString().toIntOrNull() ?: 443
+                                    "psk" -> bean.psk = opt.value.toString()
+                                    "user-key" -> bean.userKey = opt.value.toString()
+                                    "version" -> bean.version = opt.value.toString().toIntOrNull() ?: 6
+                                    "reuse" -> bean.reuse =
+                                        opt.value.toString() == "true" || opt.value.toString() == "1"
+                                    "mode" -> bean.mode = opt.value.toString()
+                                    "obfs-opts" -> (opt.value as? Map<String, Any?>)?.also {
+                                        it["mode"]?.toString()?.let { m -> bean.obfsMode = m }
+                                        it["host"]?.toString()?.let { h -> bean.obfsHost = h }
+                                    }
+                                }
+                            }
+                            proxies.add(bean)
+                        }
+
+                        "naive" -> {
+                            val bean = NaiveBean()
+                            for (opt in proxy) {
+                                if (opt.value == null) continue
+                                when (opt.key.replace("_", "-")) {
+                                    "name" -> bean.name = opt.value.toString()
+                                    "server" -> bean.serverAddress = opt.value.toString()
+                                    "port" -> bean.serverPort = opt.value.toString().toIntOrNull() ?: 443
+                                    "proto", "network" -> bean.proto =
+                                        if (opt.value.toString().equals("quic", ignoreCase = true) ||
+                                            opt.value.toString().equals("h3", ignoreCase = true)
+                                        ) "quic" else "https"
+                                    "quic" -> if (opt.value.toString() == "true" || opt.value.toString() == "1") {
+                                        bean.proto = "quic"
+                                    }
+                                    "username" -> bean.username = opt.value.toString()
+                                    "password" -> bean.password = opt.value.toString()
+                                    "sni", "servername" -> bean.sni = opt.value.toString()
+                                    "udp-over-tcp", "uot" -> bean.sUoT =
+                                        opt.value.toString() == "true" || opt.value.toString() == "1"
                                 }
                             }
                             proxies.add(bean)

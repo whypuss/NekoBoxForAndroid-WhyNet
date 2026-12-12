@@ -136,6 +136,9 @@
                 <data android:scheme="hysteria" />
                 <data android:scheme="whynet" />
                 <data android:scheme="masque" />
+                <data android:scheme="snell" />
+                <data android:scheme="http2" />
+                <data android:scheme="http3" />
 
             </intent-filter>
 
@@ -200,6 +203,9 @@
             android:configChanges="uiMode" />
         <activity
             android:name="moe.matsuri.nb4a.proxy.masque.MasqueSettingsActivity"
+            android:configChanges="uiMode" />
+        <activity
+            android:name="moe.matsuri.nb4a.proxy.snell.SnellSettingsActivity"
             android:configChanges="uiMode" />
         <activity
             android:name="moe.matsuri.nb4a.proxy.config.ConfigSettingActivity"

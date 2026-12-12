@@ -3,12 +3,45 @@ package io.nekohasekai.sagernet.fmt.naive
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.fmt.LOCALHOST
 import io.nekohasekai.sagernet.ktx.*
+import moe.matsuri.nb4a.SingBoxOptions
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 
+fun buildSingBoxOutboundNaiveBean(bean: NaiveBean): SingBoxOptions.Outbound_NaiveOptions {
+    return SingBoxOptions.Outbound_NaiveOptions().apply {
+        type = "naive"
+        server = bean.serverAddress
+        server_port = bean.serverPort
+        proto = if (bean.proto.equals("quic", ignoreCase = true)) "quic" else "https"
+        username = bean.username.blankAsNull()
+        password = bean.password.blankAsNull()
+        sni = bean.sni.blankAsNull()
+        certificates = bean.certificates.blankAsNull()
+        if (!bean.extraHeaders.isNullOrBlank()) {
+            val map = LinkedHashMap<String, String>()
+            bean.extraHeaders.lines().forEach { line ->
+                val idx = line.indexOf(':')
+                if (idx > 0) {
+                    val k = line.substring(0, idx).trim()
+                    val v = line.substring(idx + 1).trim()
+                    if (k.isNotEmpty()) map[k] = v
+                }
+            }
+            if (map.isNotEmpty()) extra_headers = map
+        }
+        quic_congestion_control = "bbr"
+        udp_over_tcp = bean.sUoT == true
+    }
+}
+
 fun parseNaive(link: String): NaiveBean {
-    val proto = link.substringAfter("+").substringBefore(":")
-    val url = ("https://" + link.substringAfter("://")).toHttpUrlOrNull()
+    val trimmed = link.trim()
+    val proto = when {
+        trimmed.startsWith("http3://", ignoreCase = true) -> "quic"
+        trimmed.startsWith("http2://", ignoreCase = true) -> "https"
+        else -> trimmed.substringAfter("+").substringBefore(":")
+    }
+    val url = ("https://" + trimmed.substringAfter("://")).toHttpUrlOrNull()
         ?: error("Invalid naive link: $link")
     return NaiveBean().also {
         it.proto = proto

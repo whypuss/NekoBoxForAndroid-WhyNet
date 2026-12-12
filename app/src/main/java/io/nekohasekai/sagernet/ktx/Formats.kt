@@ -17,6 +17,7 @@ import io.nekohasekai.sagernet.fmt.v2ray.parseV2Ray
 import moe.matsuri.nb4a.proxy.anytls.parseAnytls
 import moe.matsuri.nb4a.proxy.whynet.parseWhyNet
 import moe.matsuri.nb4a.proxy.masque.parseMasque
+import moe.matsuri.nb4a.proxy.snell.parseSnell
 import moe.matsuri.nb4a.utils.JavaUtil.gson
 import moe.matsuri.nb4a.utils.Util
 import okhttp3.HttpUrl
@@ -184,7 +185,7 @@ suspend fun parseProxies(text: String): List<AbstractBean> {
             }.onFailure {
                 Logs.w(it)
             }
-        } else if (startsWith("naive+")) {
+        } else if (startsWith("naive+") || startsWith("http2://") || startsWith("http3://")) {
             Logs.d("Try parse naive link: $this")
             runCatching {
                 entities.add(parseNaive(this))
@@ -230,6 +231,13 @@ suspend fun parseProxies(text: String): List<AbstractBean> {
             Logs.d("Try parse masque link: $this")
             runCatching {
                 entities.add(parseMasque(this))
+            }.onFailure {
+                Logs.w(it)
+            }
+        } else if (startsWith("snell://")) {
+            Logs.d("Try parse snell link: $this")
+            runCatching {
+                entities.add(parseSnell(this))
             }.onFailure {
                 Logs.w(it)
             }

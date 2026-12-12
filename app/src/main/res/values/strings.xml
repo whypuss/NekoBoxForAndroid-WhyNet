@@ -234,6 +234,14 @@
     <string name="masque_udp" translatable="false">Enable UDP</string>
     <string name="masque_remote_dns" translatable="false">Remote DNS Resolve</string>
     <string name="masque_congestion" translatable="false">Congestion Controller (bbr / cubic)</string>
+    <string name="action_snell" translatable="false">Snell</string>
+    <string name="snell_psk" translatable="false">PSK</string>
+    <string name="snell_version" translatable="false">Version (4 / 5 / 6)</string>
+    <string name="snell_reuse" translatable="false">Reuse Connection</string>
+    <string name="snell_v6_mode" translatable="false">v6 Mode (default / unshaped / unsafe-raw)</string>
+    <string name="snell_obfs_mode" translatable="false">Obfs Mode (http / tls, v4-v5)</string>
+    <string name="snell_obfs_host" translatable="false">Obfs Host</string>
+    <string name="snell_user_key" translatable="false">User Key (optional)</string>
     <string name="action_hysteria" translatable="false">Hysteria</string>
     <string name="action_ssh" translatable="false">SSH</string>
     <string name="action_wireguard" translatable="false">WireGuard</string>

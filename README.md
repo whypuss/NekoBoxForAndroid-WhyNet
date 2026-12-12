@@ -1,101 +1,59 @@
-# NekoBox for Android
+# NekoBox (macOS + Android Unified)
 
-[![API](https://img.shields.io/badge/API-21%2B-brightgreen.svg?style=flat)](https://android-arsenal.com/api?level=21)
-[![Releases](https://img.shields.io/github/v/release/MatsuriDayo/NekoBoxForAndroid)](https://github.com/MatsuriDayo/NekoBoxForAndroid/releases)
-[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-orange.svg)](https://www.gnu.org/licenses/gpl-3.0)
+[![Build & Release NekoBox (macOS + Android)](https://github.com/whypuss/nekobox/actions/workflows/build-whynet.yml/badge.svg)](https://github.com/whypuss/nekobox/actions/workflows/build-whynet.yml)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-orange.svg)](LICENSE)
 
-sing-box / universal proxy toolchain for Android.
+統一倉庫管理的跨平台代理客戶端，同時提供 **macOS 桌面端（Apple Silicon + Intel Universal）** 與 **Android 手機端 APK**，全面整合自研 **WhyNet (WhyTLS + WhyUDP)**、**Cloudflare WARP MASQUE**、**Snell (v4–v6)**、**NaiveProxy (H2/H3 原生免插件)** 與 **AnyReality**。
 
-一款使用 sing-box 的 Android 通用代理软件.
+## 下載安裝
 
-## 下载 / Downloads
+前往 [GitHub Releases](https://github.com/whypuss/nekobox/releases) 一次取得雙端最新安裝包：
 
-[![GitHub All Releases](https://img.shields.io/github/downloads/Matsuridayo/NekoBoxForAndroid/total?label=downloads-total&logo=github&style=flat-square)](https://github.com/Matsuridayo/NekoBoxForAndroid/releases)
+| 平台 | 安裝包 | 說明 |
+|---|---|---|
+| **macOS 通用版 (M1–M4 + Intel)** | `Nekobox-Mac-*-universal.dmg` | 推薦，macOS 12+ 原生 AppKit + WebKit 三內核客戶端 |
+| **macOS Apple Silicon / Intel** | `Nekobox-Mac-*-arm64.dmg` / `*-x64.dmg` | 單架構獨立版本 |
+| **Android (多數現代手機)** | `NekoBox-*-arm64-v8a.apk` | 包名 `moe.nb4a.whynet`，支援直接覆蓋升級保留所有節點 |
+| **Android 其他架構** | `NekoBox-*-armeabi-v7a.apk` / `x86.apk` / `x86_64.apk` | 32-bit ARM / 模擬器版本 |
 
-[GitHub Releases 下载](https://github.com/Matsuridayo/NekoBoxForAndroid/releases)
+### macOS 一鍵免隔離安裝（無 Gatekeeper 風險彈窗）
 
-**Google Play 版本自 2024 年 5 月起已被第三方控制，为非开源版本，请不要下载。**
+```bash
+curl -fsSL https://raw.githubusercontent.com/whypuss/nekobox/main/mac/scripts/install.sh | bash
+```
 
-**The Google Play version has been controlled by a third party since May 2024 and is a non-open
-source version. Please do not download it.**
+若已手動把 DMG 拖進「應用程式」：
 
-## 更新日志 & Telegram 发布频道 / Changelog & Telegram Channel
+```bash
+xattr -cr /Applications/Nekobox-Mac.app && open -a /Applications/Nekobox-Mac.app
+```
 
-https://t.me/Matsuridayo
+## 雙端支援的核心與協議
 
-## 项目主页 & 文档 / Homepage & Documents
+### macOS 端 (`mac/`)
+- **三內核融合**：sing-box `v1.14.4` + Xray-core + Mihomo (Clash.Meta)
+- **新增 / 升級協議**：
+  - **WhyNet (WhyTLS + WhyUDP)**：零 SNI Ghost-TCP + Silent-Drop QUIC (BBRv2/Brutal) 雙通道自研協議，完整支援 `whynet://` 與 Clash YAML
+  - **Snell (v1–v6)**：v4/v5/v6 直走原生 sing-box Snell 引擎，支援 `snell://` 標準與 Surge/Shadowrocket Base64 格式
+  - **NaiveProxy (H2 / H3)**：純 Go 原生內建 HTTP/2 (uTLS Chrome) + HTTP/3 (QUIC BBRv2) + Variant-1 Padding + UoT
+  - **MASQUE / AnyTLS / VLESS-REALITY / Hysteria 2 / TUIC v5 / WireGuard / AmneziaWG / Mieru**
+- **UI**：Liquid Glass 3.0 液態玻璃 & 懷舊雙界面（21 套主題色）
 
-https://matsuridayo.github.io
+### Android 端 (`app/` + `libcore/`)
+- **基於 MatsuriDayo/NekoBoxForAndroid 深度擴展**：
+  - **WhyNet (WhyTLS + WhyUDP)**：原生 Go 引擎，P1 單主道隱蔽 + 熔斷切換 + 7MB UDP 緩衝優化
+  - **Cloudflare WARP MASQUE (`type: masque`)**：原生 HTTP/3 `cf-connect-ip` + gVisor L3 雙棧，相容 `MASQUE-To-Clash-H3` YAML 一鍵匯入
+  - **Snell (v4 / v5 / v6)**：原生內建 `sing-snell` 引擎，支援 `snell://`、Shadowrocket Base64、Clash YAML 與手動編輯
+  - **NaiveProxy (原生免插件)**：直接內建於 `libcore`，免安裝外部插件 APK，支援 `naive+https://`、`naive+quic://`、`http2://`、`http3://`
+  - **AnyReality**：AnyTLS 支援 REALITY `pbk` / `sid`
+  - **VLESS-REALITY / VMess / Trojan / Hysteria 1/2 / TUIC / Shadowsocks / WireGuard / ShadowTLS / SSH**
 
-## 支持的代理协议 / Supported Proxy Protocols
+## 倉庫結構
 
-* SOCKS (4/4a/5)
-* HTTP(S)
-* SSH
-* Shadowsocks
-* VMess
-* Trojan
-* VLESS
-* AnyTLS
-* ShadowTLS
-* TUIC
-* Hysteria 1/2
-* WireGuard
-* Trojan-Go (trojan-go-plugin)
-* NaïveProxy (naive-plugin)
-* Mieru (mieru-plugin)
-
-请到[这里](https://matsuridayo.github.io/nb4a-plugin/)下载插件以获得完整的代理支持.
-
-Please visit [here](https://matsuridayo.github.io/nb4a-plugin/) to download plugins for full proxy
-supports.
-
-## 支持的订阅格式 / Supported Subscription Format
-
-* 一些广泛使用的格式 (如 Shadowsocks, ClashMeta 和 v2rayN)
-* sing-box 出站
-
-仅支持解析出站，即节点。分流规则等信息会被忽略。
-
-* Some widely used formats (like Shadowsocks, ClashMeta and v2rayN)
-* sing-box outbound
-
-Only resolving outbound, i.e. nodes, is supported. Information such as diversion rules are ignored.
-
-## 捐助 / Donate
-
-<details>
-
-如果这个项目对您有帮助, 可以通过捐赠的方式帮助我们维持这个项目.
-
-捐赠满等额 50 USD 可以在「[捐赠榜](https://mtrdnt.pages.dev/donation_list)」显示头像, 如果您未被添加到这里,
-欢迎联系我们补充.
-
-Donations of 50 USD or more can display your avatar on
-the [Donation List](https://mtrdnt.pages.dev/donation_list). If you are not added here, please
-contact us to add it.
-
-USDT TRC20
-
-`TRhnA7SXE5Sap5gSG3ijxRmdYFiD4KRhPs`
-
-XMR
-
-`49bwESYQjoRL3xmvTcjZKHEKaiGywjLYVQJMUv79bXonGiyDCs8AzE3KiGW2ytTybBCpWJUvov8SjZZEGg66a4e59GXa6k5`
-
-</details>
-
-## Credits
-
-Core:
-
-- [SagerNet/sing-box](https://github.com/SagerNet/sing-box)
-
-Android GUI:
-
-- [shadowsocks/shadowsocks-android](https://github.com/shadowsocks/shadowsocks-android)
-- [SagerNet/SagerNet](https://github.com/SagerNet/SagerNet)
-
-Web Dashboard:
-
-- [Yacd-meta](https://github.com/MetaCubeX/Yacd-meta)
+```text
+.
+├── app/                   # Android App (Kotlin / Java / Material UI)
+├── libcore/               # Android Go 核心 (sing-box + WhyNet / MASQUE / Snell / Naive)
+├── mac/                   # macOS 客戶端 (Go 三內核 + Objective-C AppKit/WebKit + Web UI)
+└── .github/workflows/     # 雙平台統一編譯與 GitHub Release 自動發佈流水線
+```
