@@ -67,8 +67,11 @@ func GetSystemInfo() SystemInfo {
 		osVer = fmt.Sprintf("Windows 10 (Build %d)", v.BuildNumber)
 	}
 	chipLabel := "Windows x64 (amd64)"
-	if runtime.GOARCH == "arm64" {
+	switch runtime.GOARCH {
+	case "arm64":
 		chipLabel = "Windows ARM64"
+	case "386":
+		chipLabel = "Windows x86 (32-bit)"
 	}
 	elevated := CanUseTUN()
 	return SystemInfo{

@@ -193,8 +193,11 @@ func (u *Updater) Check(ctx context.Context, currentVersion, appPath string, pro
 	}
 
 	wantArch := "amd64"
-	if runtime.GOARCH == "arm64" {
+	switch runtime.GOARCH {
+	case "arm64":
 		wantArch = "arm64"
+	case "386":
+		wantArch = "x86"
 	}
 	var best *UpdateAsset
 	var sumsURL string

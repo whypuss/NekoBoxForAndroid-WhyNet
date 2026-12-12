@@ -1,4 +1,4 @@
-VERSION ?= 1.7.1
+VERSION ?= 1.7.2
 
 .PHONY: all universal arm64 x64 amd64 dmg dmg-all test clean run
 

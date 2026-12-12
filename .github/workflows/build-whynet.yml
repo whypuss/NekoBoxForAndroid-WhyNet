@@ -192,7 +192,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Build Windows EXEs (amd64 + arm64)
+    name: Build Windows EXEs (amd64 + x86 + arm64)
     runs-on: windows-latest
     env:
       GOTOOLCHAIN: auto
@@ -232,7 +232,7 @@ jobs:
         run: |
           go test -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_v2ray_api" -ldflags "-checklinkname=0" ./internal/whynet/... ./internal/naive/... ./internal/parser/... ./internal/configbuilder/...
 
-      - name: Build Windows amd64 & arm64 EXEs
+      - name: Build Windows amd64, x86 (32-bit) & arm64 EXEs
         working-directory: mac/core
         shell: bash
         env:
@@ -247,6 +247,10 @@ jobs:
           rsrc -arch amd64 -ico ../assets/icon.ico -o cmd/nekobox-core/rsrc_windows_amd64.syso
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags "$TAGS" -ldflags "$LDFLAGS" -o "../../dist-windows/NekoBox-Windows-${VER}-amd64.exe" ./cmd/nekobox-core
           rm -f cmd/nekobox-core/rsrc_windows_amd64.syso
+
+          rsrc -arch 386 -ico ../assets/icon.ico -o cmd/nekobox-core/rsrc_windows_386.syso
+          CGO_ENABLED=0 GOOS=windows GOARCH=386 go build -tags "$TAGS" -ldflags "$LDFLAGS" -o "../../dist-windows/NekoBox-Windows-${VER}-x86.exe" ./cmd/nekobox-core
+          rm -f cmd/nekobox-core/rsrc_windows_386.syso
 
           rsrc -arch arm64 -ico ../assets/icon.ico -o cmd/nekobox-core/rsrc_windows_arm64.syso
           CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -tags "$TAGS" -ldflags "$LDFLAGS" -o "../../dist-windows/NekoBox-Windows-${VER}-arm64.exe" ./cmd/nekobox-core
@@ -311,7 +315,7 @@ jobs:
           統一倉庫管理 macOS、Windows 與 Android 三平台客戶端，全面採用全新「藍貓紙盒」品牌 Logo。
 
           ### 協議與核心亮點
-          - **Windows (\`NekoBox-Windows-${VER}-amd64.exe\` / \`arm64.exe\`)**：
+          - **Windows (\`NekoBox-Windows-${VER}-amd64.exe\` / \`x86.exe\` / \`arm64.exe\`)**：
             - 單一綠色免安裝 \`.exe\`（無黑框視窗、內嵌藍貓圖示與原生系統匣常駐選單、自動以 Edge 獨立 App 視窗開啟 Liquid Glass 3.0 介面）
             - 原生 Windows 系統代理即時生效（註冊表 + \`wininet.dll\` 刷新）、開機自啟、TUN 模式（\`wintun\`）
             - 完整三內核（sing-box + Xray-core + Mihomo）+ **WhyNet / MASQUE / Snell v4–v6 / NaiveProxy H2/H3 / AnyTLS / REALITY**
