@@ -22,4 +22,5 @@ jniLibs/
 release.keystore
 /dist/
 /dist-android/
+/dist-windows/
 /release-dist/

@@ -13,12 +13,10 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"nekobox-mac/internal/configbuilder"
@@ -850,15 +848,7 @@ func (s *Server) handleMacInstallApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Relaunch && filepath.Clean(s.appPath) != filepath.Clean(dest) {
-		go func() {
-			time.Sleep(250 * time.Millisecond)
-			_ = exec.Command("/usr/bin/open", "-n", "-a", dest).Start()
-			time.Sleep(200 * time.Millisecond)
-			if ppid := os.Getppid(); ppid > 1 {
-				_ = syscall.Kill(ppid, syscall.SIGTERM)
-			}
-			_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
-		}()
+		go relaunchInstalledApp(dest)
 	}
 	writeJSON(w, map[string]any{"ok": true, "dest": dest})
 }
